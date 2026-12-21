@@ -1,4 +1,4 @@
-//! MCU <-> FPGA SPI register interface.
+//! MCU <-> FPGA SPI register interface (legacy SG + tri-protocol v1).
 
 use crate::regs::*;
 
@@ -62,6 +62,13 @@ pub struct RxMeta {
 pub struct TxDesc {
     pub port: Port,
     pub patch_st_at: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxSubmit {
+    Sent,
+    Busy,
+    Aborted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -138,6 +145,24 @@ impl HwRxStream {
 pub trait FpgaPort {
     fn ticks(&mut self) -> u64;
     fn sample_time(&mut self) -> u32;
+    /// Read a tightly aligned `(ticks, sample_time)` pair so `rx_rtp_off` is not skewed
+    /// by intervening SPI traffic.
+    fn tick_and_st(&mut self) -> (u64, u32) {
+        let st1 = self.sample_time();
+        let t = self.ticks();
+        let st2 = self.sample_time();
+        if st1 == st2 {
+            (t, st1)
+        } else {
+            let t2 = self.ticks();
+            let st3 = self.sample_time();
+            if st2 == st3 {
+                (t2, st2)
+            } else {
+                (t2, st3)
+            }
+        }
+    }
     fn load_sample_time(&mut self, at_tick: u64, st: u32);
     fn rx_pop(&mut self, buf: &mut [u8]) -> Option<RxMeta>;
     fn tx_send(&mut self, frame: &[u8], desc: TxDesc) -> bool;
@@ -153,6 +178,134 @@ pub trait FpgaPort {
     fn write_rx_stream(&mut self, idx: usize, s: &HwRxStream);
     fn arm_stream_swap(&mut self, at_st: Option<u32>);
     fn commit_gain(&mut self, ch: usize, target_q420: u32, delta_q420: u32);
+
+    // ---- Tri-protocol v1 extensions (graceful legacy defaults) ----
+
+    fn cap_id(&mut self) -> u32 {
+        0
+    }
+
+    fn is_tri_capable(&mut self) -> bool {
+        self.cap_id() == REG_CAP_TRI_V1
+    }
+
+    fn poll_link_step(&mut self) -> LinkStatus {
+        self.link_status()
+    }
+
+    fn set_port_enables(&mut self, a_tx: bool, b_tx: bool, a_rx: bool, b_rx: bool) {
+        let mode = match (a_tx, b_tx, b_rx) {
+            (true, true, _) => PortMode::Dual,
+            (false, true, _) => PortMode::SingleB,
+            (true, false, true) => PortMode::ProbeA,
+            _ => PortMode::SingleA,
+        };
+        let _ = a_rx;
+        self.set_port_mode(mode);
+    }
+
+    fn tx_status(&mut self) -> u32 {
+        0
+    }
+
+    fn tx_send_ts(&mut self, frame: &[u8], port: Port, _tx_ts_arm: bool) -> TxSubmit {
+        if self.tx_send(frame, TxDesc { port, patch_st_at: None }) {
+            TxSubmit::Sent
+        } else {
+            TxSubmit::Busy
+        }
+    }
+
+    fn read_tx_ts(&mut self) -> Option<(Port, u64)> {
+        None
+    }
+
+    fn ctrl_drop_count(&mut self) -> u32 {
+        0
+    }
+
+    fn read_tri_ctrl(&mut self) -> u32 {
+        0
+    }
+
+    fn write_tri_ctrl(&mut self, _val: u32) {}
+
+    fn read_smart_stat(&mut self) -> u32 {
+        SMART_PLL_LOCKED
+    }
+
+    fn write_smart_clr(&mut self, _mask: u32) {}
+
+    fn read_smart_bcast(&mut self) -> u32 {
+        BCAST_BRIDGE_IDLE
+    }
+
+    fn read_act_ctrl(&mut self) -> u32 {
+        0
+    }
+
+    fn read_active_token(&mut self) -> u32 {
+        0
+    }
+
+    fn arm_stream_swap_ex(&mut self, at_st: Option<u32>, _apply_aes67_shadow: bool) {
+        self.arm_stream_swap(at_st);
+    }
+
+    fn stage_gain(&mut self, ch: usize, target_q420: u32, delta_q420: u32) {
+        self.commit_gain(ch, target_q420, delta_q420);
+    }
+
+    fn read_gain_exec(&mut self) -> (u16, bool, bool) {
+        (0, false, false)
+    }
+
+    fn arm_gain_exec(&mut self, _target_phys_sample: u16, _arm_b0: bool, _arm_b1: bool) {}
+
+    fn write_aes67_src_ip(&mut self, _ip: [u8; 4]) {}
+
+    fn write_aes67_tx_cfg(&mut self, _en_mask: u8, _port_mask: u8, _pt: u8, _udp_port: u16) {}
+
+    fn write_aes67_tx_shadow(&mut self, _en_mask: u8, _port_mask: u8) {}
+
+    fn write_aes67_tx_mcast(&mut self, _base_ip: [u8; 4]) {}
+
+    fn write_aes67_tx_ptp_off(&mut self, _off: u32) {}
+
+    fn read_aes67_counts(&mut self) -> (u32, u32, u32) {
+        (0, 0, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_aes67_rx_slot(
+        &mut self,
+        _slot: usize,
+        _enable: bool,
+        _mcast_ip: [u8; 4],
+        _udp_port: u16,
+        _base_ch: u8,
+        _ch_count: u8,
+        _lat_samples: u16,
+        _pt: u8,
+        _rtp_off: u32,
+    ) {
+    }
+
+    fn write_aes67_rx_off(&mut self, _slot: usize, _rtp_off: u32) {}
+
+    fn aes50_aux_tx_write(&mut self, _byte: u8, _commit: bool) {}
+
+    fn aes50_aux_tx_abort(&mut self) {}
+
+    fn aes50_aux_rx_peek(&mut self) -> u32 {
+        0
+    }
+
+    fn aes50_aux_rx_pop(&mut self) {}
+
+    fn read_aes50_counters(&mut self) -> (u16, u16, u16, u16) {
+        (0, 0, 0, 0)
+    }
 }
 
 /// 100 MHz oversampled SPI transport.
@@ -197,8 +350,13 @@ fn pack_ch_map(map: &[u8; MAX_STREAM_MAP]) -> [u32; 10] {
 pub struct RegFpga<B: SpiBus> {
     pub bus: B,
     ctrl: u32,
+    tri_ctrl: u32,
+    tri_capable: bool,
+    aes67_rx_pt: u32,
     phy_addr_a: Option<u8>,
     phy_addr_b: Option<u8>,
+    mdio_step: u8,
+    cached_links: LinkStatus,
 }
 
 impl<B: SpiBus> RegFpga<B> {
@@ -206,19 +364,33 @@ impl<B: SpiBus> RegFpga<B> {
         Self {
             bus,
             ctrl: CTRL_A_TX | CTRL_A_RX,
+            tri_ctrl: 0,
+            tri_capable: false,
+            aes67_rx_pt: 0,
             phy_addr_a: None,
             phy_addr_b: None,
+            mdio_step: 0,
+            cached_links: LinkStatus { a_up: false, b_up: false },
         }
     }
 
     pub fn probe(&mut self) -> bool {
-        self.bus.read32(REG_ID) == REG_ID_MAGIC
+        let ok = self.bus.read32(REG_ID) == REG_ID_MAGIC;
+        if ok {
+            self.tri_capable = self.bus.read32(REG_CAP_ID) == REG_CAP_TRI_V1;
+        }
+        ok
+    }
+
+    pub const fn tri_capable(&self) -> bool {
+        self.tri_capable
     }
 
     /// True once FPGA finished configuring CS2000-CP and ECP5 main PLL is locked.
     pub fn cs2000_ready(&mut self) -> bool {
         let s = self.bus.read32(REG_CTRL);
-        (s & (CTRL_STAT_CS2000_DONE | CTRL_STAT_PLL_LOCK)) == (CTRL_STAT_CS2000_DONE | CTRL_STAT_PLL_LOCK)
+        (s & (CTRL_STAT_CS2000_DONE | CTRL_STAT_PLL_LOCK))
+            == (CTRL_STAT_CS2000_DONE | CTRL_STAT_PLL_LOCK)
     }
 
     /// Release converter resets (`AD_nRESET` / `DA_nRESET`); call only after `cs2000_ready()` and live ticks.
@@ -255,6 +427,7 @@ impl<B: SpiBus> RegFpga<B> {
             self.phy_addr_a = non_zero[0];
             self.phy_addr_b = non_zero[1];
         }
+        self.cached_links = self.link_status();
     }
 
     fn mdio_bit_out(&mut self, bit: bool) {
@@ -314,6 +487,34 @@ impl<B: SpiBus> RegFpga<B> {
         self.ctrl = (self.ctrl & !clear) | set;
         self.bus.write32(REG_CTRL, self.ctrl);
     }
+
+    fn submit_tx(&mut self, frame: &[u8], port: Port, patch_st_at: Option<u16>, tx_ts_arm: bool) -> TxSubmit {
+        if frame.len() < 60 || frame.len() > 1518 {
+            return TxSubmit::Aborted;
+        }
+        if (self.bus.read32(REG_TX_CTRL) & TX_CTRL_STAT_SENDING) != 0 {
+            return TxSubmit::Busy;
+        }
+        if tx_ts_arm && self.tri_capable && (self.bus.read32(REG_SMART_STAT) & SMART_TX_TS_VALID) != 0 {
+            return TxSubmit::Busy;
+        }
+        self.bus.write_bytes(REG_TX_WIN_BASE, frame);
+        let mut w = (frame.len() as u32) | ((port as u32) << 11);
+        if let Some(off) = patch_st_at {
+            w |= TX_CTRL_PATCH_EN | ((u32::from(off) & 0x7FF) << 16);
+        }
+        if tx_ts_arm && self.tri_capable {
+            w |= TX_CTRL_TS_ARM;
+        }
+        self.bus.write32(REG_TX_CTRL, w);
+        if self.tri_capable {
+            let st = self.bus.read32(REG_TX_CTRL);
+            if (st & TX_CTRL_STAT_ABORTED) != 0 && (st & TX_CTRL_STAT_SENDING) == 0 {
+                return TxSubmit::Aborted;
+            }
+        }
+        TxSubmit::Sent
+    }
 }
 
 impl<B: SpiBus> FpgaPort for RegFpga<B> {
@@ -325,6 +526,25 @@ impl<B: SpiBus> FpgaPort for RegFpga<B> {
 
     fn sample_time(&mut self) -> u32 {
         self.bus.read32(REG_ST_NOW)
+    }
+
+    fn tick_and_st(&mut self) -> (u64, u32) {
+        let st1 = self.bus.read32(REG_ST_NOW);
+        let t = self.ticks();
+        let st2 = self.bus.read32(REG_ST_NOW);
+        if st1 == st2 {
+            return (t, st1);
+        }
+        // Retry once if ST ticked across `ticks()`; if ST crossed again (e.g. slow SPI),
+        // read REG_TICK_LO..REG_ST_NOW in a single contiguous 3-word burst.
+        let t2 = self.ticks();
+        let st3 = self.bus.read32(REG_ST_NOW);
+        if st2 == st3 {
+            return (t2, st2);
+        }
+        let mut w = [0u32; 3];
+        self.bus.read_words(REG_TICK_LO, &mut w);
+        ((u64::from(w[1]) << 32) | u64::from(w[0]), w[2])
     }
 
     fn load_sample_time(&mut self, at_tick: u64, st: u32) {
@@ -354,19 +574,34 @@ impl<B: SpiBus> FpgaPort for RegFpga<B> {
     }
 
     fn tx_send(&mut self, frame: &[u8], desc: TxDesc) -> bool {
-        if frame.len() < 60 || frame.len() > 1518 {
-            return false;
+        self.submit_tx(frame, desc.port, desc.patch_st_at, false) == TxSubmit::Sent
+    }
+
+    fn tx_send_ts(&mut self, frame: &[u8], port: Port, tx_ts_arm: bool) -> TxSubmit {
+        self.submit_tx(frame, port, None, tx_ts_arm)
+    }
+
+    fn tx_status(&mut self) -> u32 {
+        self.bus.read32(REG_TX_CTRL)
+    }
+
+    fn read_tx_ts(&mut self) -> Option<(Port, u64)> {
+        if !self.tri_capable {
+            return None;
         }
-        if (self.bus.read32(REG_TX_CTRL) & 1) != 0 {
-            return false;
+        let st = self.bus.read32(REG_SMART_STAT);
+        if (st & SMART_TX_TS_VALID) == 0 {
+            return None;
         }
-        self.bus.write_bytes(REG_TX_WIN_BASE, frame);
-        let mut w = (frame.len() as u32) | ((desc.port as u32) << 11);
-        if let Some(off) = desc.patch_st_at {
-            w |= (1 << 15) | ((u32::from(off) & 0x7FF) << 16);
-        }
-        self.bus.write32(REG_TX_CTRL, w);
-        true
+        let mut w = [0u32; 2];
+        self.bus.read_words(REG_TX_TS_LO, &mut w);
+        self.bus.write32(REG_SMART_CLR, SMART_CLR_TX_TS);
+        let port = if (st & SMART_TX_TS_PORT_B) != 0 { Port::B } else { Port::A };
+        Some((port, (u64::from(w[1]) << 32) | u64::from(w[0])))
+    }
+
+    fn ctrl_drop_count(&mut self) -> u32 {
+        self.bus.read32(REG_CNT_CTRL_DROP)
     }
 
     fn set_beacon(&mut self, cfg: BeaconCfg) {
@@ -419,13 +654,47 @@ impl<B: SpiBus> FpgaPort for RegFpga<B> {
             let _ = this.mdio_read(p, 1);
             (this.mdio_read(p, 1) & (1 << 2)) != 0
         };
-        let a_up = read_link(self, self.phy_addr_a);
-        let b_up = read_link(self, self.phy_addr_b);
         if self.phy_addr_a.is_none() && self.phy_addr_b.is_none() {
-            // Fallback when PHYAD0 collides or MDIO not responding: treat Port A as active
             return LinkStatus { a_up: true, b_up: false };
         }
-        LinkStatus { a_up, b_up }
+        let a_up = read_link(self, self.phy_addr_a);
+        let b_up = read_link(self, self.phy_addr_b);
+        self.cached_links = LinkStatus { a_up, b_up };
+        self.cached_links
+    }
+
+    fn poll_link_step(&mut self) -> LinkStatus {
+        if self.phy_addr_a.is_none() && self.phy_addr_b.is_none() {
+            return LinkStatus { a_up: true, b_up: false };
+        }
+        match self.mdio_step & 3 {
+            0 => {
+                if let Some(p) = self.phy_addr_a {
+                    let _ = self.mdio_read(p, 1);
+                } else {
+                    self.cached_links.a_up = false;
+                }
+            }
+            1 => {
+                if let Some(p) = self.phy_addr_a {
+                    self.cached_links.a_up = (self.mdio_read(p, 1) & (1 << 2)) != 0;
+                }
+            }
+            2 => {
+                if let Some(p) = self.phy_addr_b {
+                    let _ = self.mdio_read(p, 1);
+                } else {
+                    self.cached_links.b_up = false;
+                }
+            }
+            _ => {
+                if let Some(p) = self.phy_addr_b {
+                    self.cached_links.b_up = (self.mdio_read(p, 1) & (1 << 2)) != 0;
+                }
+            }
+        }
+        self.mdio_step = (self.mdio_step + 1) & 3;
+        self.cached_links
     }
 
     fn set_port_mode(&mut self, mode: PortMode) {
@@ -435,6 +704,23 @@ impl<B: SpiBus> FpgaPort for RegFpga<B> {
             PortMode::ProbeA => CTRL_A_TX | CTRL_A_RX | CTRL_B_RX,
             PortMode::Dual => CTRL_A_TX | CTRL_B_TX | CTRL_A_RX | CTRL_B_RX,
         };
+        self.set_ctrl(bits, CTRL_A_TX | CTRL_B_TX | CTRL_A_RX | CTRL_B_RX);
+    }
+
+    fn set_port_enables(&mut self, a_tx: bool, b_tx: bool, a_rx: bool, b_rx: bool) {
+        let mut bits = 0u32;
+        if a_tx {
+            bits |= CTRL_A_TX;
+        }
+        if b_tx {
+            bits |= CTRL_B_TX;
+        }
+        if a_rx {
+            bits |= CTRL_A_RX;
+        }
+        if b_rx {
+            bits |= CTRL_B_RX;
+        }
         self.set_ctrl(bits, CTRL_A_TX | CTRL_B_TX | CTRL_A_RX | CTRL_B_RX);
     }
 
@@ -472,7 +758,11 @@ impl<B: SpiBus> FpgaPort for RegFpga<B> {
             return;
         }
         let base = REG_RX_TABLE_BASE + (idx as u16) * 16;
-        let max_lat = 112u16.saturating_sub(s.fpp / 2);
+        let max_lat = if self.tri_capable {
+            240u16.saturating_sub(s.fpp)
+        } else {
+            112u16.saturating_sub(s.fpp / 2)
+        };
         let lat = u32::from(s.latency.min(max_lat));
         let w0 = u32::from(s.enable)
             | (fpp_code(s.fpp) << 2)
@@ -492,8 +782,20 @@ impl<B: SpiBus> FpgaPort for RegFpga<B> {
 
     fn arm_stream_swap(&mut self, at_st: Option<u32>) {
         match at_st {
-            Some(st) => self.bus.write_words(REG_ACT_ST, &[st, 1]),
-            None => self.bus.write32(REG_ACT_CTRL, 2),
+            Some(st) => self.bus.write_words(REG_ACT_ST, &[st, ACT_CTRL_ARM]),
+            None => self.bus.write32(REG_ACT_CTRL, ACT_CTRL_SWAP_NOW),
+        }
+    }
+
+    fn arm_stream_swap_ex(&mut self, at_st: Option<u32>, apply_aes67_shadow: bool) {
+        let extra = if apply_aes67_shadow && self.tri_capable {
+            ACT_CTRL_APPLY_AES67
+        } else {
+            0
+        };
+        match at_st {
+            Some(st) => self.bus.write_words(REG_ACT_ST, &[st, ACT_CTRL_ARM | extra]),
+            None => self.bus.write32(REG_ACT_CTRL, ACT_CTRL_SWAP_NOW | extra),
         }
     }
 
@@ -502,5 +804,213 @@ impl<B: SpiBus> FpgaPort for RegFpga<B> {
             let commit = ((ch as u32) << 24) | (delta_q420 & 0x00FF_FFFF);
             self.bus.write_words(REG_GAIN_TARGET, &[target_q420 & 0x00FF_FFFF, commit]);
         }
+    }
+
+    fn stage_gain(&mut self, ch: usize, target_q420: u32, delta_q420: u32) {
+        if ch < 32 {
+            let flag = if self.tri_capable { GAIN_COMMIT_STAGED } else { 0 };
+            let commit = flag | ((ch as u32) << 24) | (delta_q420 & 0x00FF_FFFF);
+            self.bus.write_words(REG_GAIN_TARGET, &[target_q420 & 0x00FF_FFFF, commit]);
+        }
+    }
+
+    fn read_gain_exec(&mut self) -> (u16, bool, bool) {
+        if !self.tri_capable {
+            return (0, false, false);
+        }
+        let v = self.bus.read32(REG_GAIN_EXEC);
+        (
+            (v & 0xFFFF) as u16,
+            (v & GAIN_EXEC_ARM_B0) != 0,
+            (v & GAIN_EXEC_ARM_B1) != 0,
+        )
+    }
+
+    fn arm_gain_exec(&mut self, target_phys_sample: u16, arm_b0: bool, arm_b1: bool) {
+        if !self.tri_capable {
+            return;
+        }
+        let mut w = u32::from(target_phys_sample);
+        if arm_b0 {
+            w |= GAIN_EXEC_ARM_B0;
+        }
+        if arm_b1 {
+            w |= GAIN_EXEC_ARM_B1;
+        }
+        self.bus.write32(REG_GAIN_EXEC, w);
+    }
+
+    fn cap_id(&mut self) -> u32 {
+        let id = self.bus.read32(REG_CAP_ID);
+        self.tri_capable = id == REG_CAP_TRI_V1;
+        id
+    }
+
+    fn read_tri_ctrl(&mut self) -> u32 {
+        if !self.tri_capable {
+            return 0;
+        }
+        self.tri_ctrl = self.bus.read32(REG_TRI_CTRL);
+        self.tri_ctrl
+    }
+
+    fn write_tri_ctrl(&mut self, val: u32) {
+        if !self.tri_capable {
+            return;
+        }
+        self.tri_ctrl = val & !TRI_RING_CLR_REQ;
+        self.bus.write32(REG_TRI_CTRL, val);
+    }
+
+    fn read_smart_stat(&mut self) -> u32 {
+        if !self.tri_capable {
+            return SMART_PLL_LOCKED;
+        }
+        self.bus.read32(REG_SMART_STAT)
+    }
+
+    fn write_smart_clr(&mut self, mask: u32) {
+        if self.tri_capable && mask != 0 {
+            self.bus.write32(REG_SMART_CLR, mask);
+        }
+    }
+
+    fn read_smart_bcast(&mut self) -> u32 {
+        if !self.tri_capable {
+            return BCAST_BRIDGE_IDLE;
+        }
+        self.bus.read32(REG_SMART_BCAST)
+    }
+
+    fn read_act_ctrl(&mut self) -> u32 {
+        self.bus.read32(REG_ACT_CTRL)
+    }
+
+    fn read_active_token(&mut self) -> u32 {
+        self.bus.read32(REG_ACTIVE_TOKEN)
+    }
+
+    fn write_aes67_src_ip(&mut self, ip: [u8; 4]) {
+        if self.tri_capable {
+            self.bus.write32(REG_AES67_SRC_IP, u32::from_be_bytes(ip));
+        }
+    }
+
+    fn write_aes67_tx_cfg(&mut self, en_mask: u8, port_mask: u8, pt: u8, udp_port: u16) {
+        if self.tri_capable {
+            let w = u32::from(en_mask & 0x0F)
+                | (u32::from(port_mask & 0x0F) << 4)
+                | (u32::from(pt) << 8)
+                | (u32::from(udp_port) << 16);
+            self.bus.write32(REG_AES67_TX_CFG, w);
+        }
+    }
+
+    fn write_aes67_tx_shadow(&mut self, en_mask: u8, port_mask: u8) {
+        if self.tri_capable {
+            let w = u32::from(en_mask & 0x0F) | (u32::from(port_mask & 0x0F) << 4);
+            self.bus.write32(REG_AES67_TX_SH, w);
+        }
+    }
+
+    fn write_aes67_tx_mcast(&mut self, base_ip: [u8; 4]) {
+        if self.tri_capable {
+            self.bus.write32(REG_AES67_TX_MCAST, u32::from_be_bytes(base_ip));
+        }
+    }
+
+    fn write_aes67_tx_ptp_off(&mut self, off: u32) {
+        if self.tri_capable {
+            self.bus.write32(REG_AES67_TX_PTP_OFF, off);
+        }
+    }
+
+    fn read_aes67_counts(&mut self) -> (u32, u32, u32) {
+        if !self.tri_capable {
+            return (0, 0, 0);
+        }
+        let mut w = [0u32; 3];
+        self.bus.read_words(REG_AES67_TX_PKTS, &mut w);
+        (w[0], w[1], w[2])
+    }
+
+    fn write_aes67_rx_slot(
+        &mut self,
+        slot: usize,
+        enable: bool,
+        mcast_ip: [u8; 4],
+        udp_port: u16,
+        base_ch: u8,
+        ch_count: u8,
+        lat_samples: u16,
+        pt: u8,
+        rtp_off: u32,
+    ) {
+        if !self.tri_capable || slot >= 4 {
+            return;
+        }
+        let w0_addr = REG_AES67_RX_BASE + (slot as u16) * 2;
+        let w1_addr = w0_addr + 1;
+        // Write-order contract: disable Word 0 first -> write Word 1, RX_PT, RX_OFF -> enable Word 0.
+        self.bus.write32(w0_addr, 0);
+        let lat_q = ((lat_samples / 4).clamp(16, 63)) as u32;
+        let w1 = u32::from(udp_port)
+            | (u32::from(base_ch.min(27)) << 16)
+            | (u32::from(ch_count.clamp(1, 8)) << 21)
+            | (lat_q << 25);
+        self.bus.write32(w1_addr, w1);
+        let shift = (slot as u32) * 8;
+        self.aes67_rx_pt = (self.aes67_rx_pt & !(0xFF << shift)) | (u32::from(pt) << shift);
+        self.bus.write32(REG_AES67_RX_PT, self.aes67_rx_pt);
+        self.bus.write32(REG_AES67_RX_OFF0 + slot as u16, rtp_off);
+        if enable {
+            self.bus.write32(w0_addr, u32::from_be_bytes(mcast_ip));
+        }
+    }
+
+    fn write_aes67_rx_off(&mut self, slot: usize, rtp_off: u32) {
+        if self.tri_capable && slot < 4 {
+            self.bus.write32(REG_AES67_RX_OFF0 + slot as u16, rtp_off);
+        }
+    }
+
+    fn aes50_aux_tx_write(&mut self, byte: u8, commit: bool) {
+        if self.tri_capable {
+            let w = u32::from(byte) | if commit { AUX_TX_COMMIT } else { 0 };
+            self.bus.write32(REG_AES50_AUX_TX, w);
+        }
+    }
+
+    fn aes50_aux_tx_abort(&mut self) {
+        if self.tri_capable {
+            self.bus.write32(REG_AES50_AUX_TX, AUX_TX_ABORT);
+        }
+    }
+
+    fn aes50_aux_rx_peek(&mut self) -> u32 {
+        if !self.tri_capable {
+            return 0;
+        }
+        self.bus.read32(REG_AES50_AUX_RX)
+    }
+
+    fn aes50_aux_rx_pop(&mut self) {
+        if self.tri_capable {
+            self.bus.write32(REG_AES50_AUX_RX, 1);
+        }
+    }
+
+    fn read_aes50_counters(&mut self) -> (u16, u16, u16, u16) {
+        if !self.tri_capable {
+            return (0, 0, 0, 0);
+        }
+        let fec = self.bus.read32(REG_AES50_FEC_CNT);
+        let err = self.bus.read32(REG_AES50_ERR_CNT);
+        (
+            (fec & 0xFFFF) as u16,
+            (fec >> 16) as u16,
+            (err & 0xFFFF) as u16,
+            (err >> 16) as u16,
+        )
     }
 }

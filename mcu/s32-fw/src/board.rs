@@ -11,6 +11,7 @@
 use crate::regs::*;
 use core::sync::atomic::{AtomicU32, Ordering};
 use s32_core::app::{Board, MuteState};
+use s32_core::config::{FlashStorage, CONFIG_PAGE_A, CONFIG_PAGE_B, CONFIG_PAGE_SIZE};
 use s32_core::preamp::IMAGE_BYTES;
 use soundflex_protocol::eth::Mac;
 
@@ -97,6 +98,10 @@ pub fn init() {
         }
     }
     init_gpio();
+    // Enable Cortex-M DWT cycle counter (72 MHz) for masked-IRQ Flash erase/program millis compensation.
+    modify32(DCB_DEMCR, 0, 1 << 24); // TRCENA
+    w32(DWT_CYCCNT, 0);
+    modify32(DWT_CTRL, 0, 1); // CYCCNTENA
     w16(USART1_BRR, 0x0753); // 72 MHz / 1875 = 38400 bps
     w16(USART1_CR1, 0x200C); // UE | TE | RE
 }
@@ -339,8 +344,199 @@ pub fn system_reset() -> ! {
     }
 }
 
+const FLASH_KEY1: u32 = 0x4567_0123;
+const FLASH_KEY2: u32 = 0xCDEF_89AB;
+const FLASH_SR_BSY: u32 = 1 << 0;
+const FLASH_SR_ERR: u32 = (1 << 2) | (1 << 4);
+const FLASH_SR_CLR: u32 = (1 << 2) | (1 << 4) | (1 << 5);
+const FLASH_CR_PG: u32 = 1 << 0;
+const FLASH_CR_PER: u32 = 1 << 1;
+const FLASH_CR_STRT: u32 = 1 << 6;
+const FLASH_CR_LOCK: u32 = 1 << 7;
+const FLASH_ERASE_TIMEOUT: u32 = 12_000_000;
+const FLASH_PROG_TIMEOUT: u32 = 200_000;
+
+/// Erase one 2 KiB GD32F303 Flash config page from SRAM with IRQs masked.
+#[link_section = ".data"]
+#[inline(never)]
+pub fn flash_erase_page_sram(page_addr: u32) -> bool {
+    if page_addr != CONFIG_PAGE_A && page_addr != CONFIG_PAGE_B {
+        return false;
+    }
+    let primask: u32;
+    // SAFETY: masks IRQs during single-bank Flash erase so no ISR fetches from Flash.
+    unsafe {
+        core::arch::asm!("mrs {}, primask", "cpsid i", out(reg) primask, options(nomem, nostack));
+        core::ptr::write_volatile(IWDG_KR as *mut u32, 0xAAAA);
+
+        let cr = core::ptr::read_volatile(FLASH_CR as *const u32);
+        if (cr & FLASH_CR_LOCK) != 0 {
+            core::ptr::write_volatile(FLASH_KEYR as *mut u32, FLASH_KEY1);
+            core::ptr::write_volatile(FLASH_KEYR as *mut u32, FLASH_KEY2);
+        }
+        core::ptr::write_volatile(FLASH_SR as *mut u32, FLASH_SR_CLR);
+        core::ptr::write_volatile(FLASH_CR as *mut u32, FLASH_CR_PER);
+        core::ptr::write_volatile(FLASH_AR as *mut u32, page_addr);
+        core::ptr::write_volatile(FLASH_CR as *mut u32, FLASH_CR_PER | FLASH_CR_STRT);
+        core::arch::asm!("dsb", "isb", options(nostack));
+
+        let mut timeout = FLASH_ERASE_TIMEOUT;
+        while (core::ptr::read_volatile(FLASH_SR as *const u32) & FLASH_SR_BSY) != 0 && timeout > 0 {
+            timeout -= 1;
+        }
+        let sr = core::ptr::read_volatile(FLASH_SR as *const u32);
+        if (sr & FLASH_SR_BSY) != 0 {
+            // Bank still busy after timeout: NEVER re-enable IRQs or return to Flash.
+            // Mute outputs, request controlled system reset from SRAM, and spin without feeding IWDG.
+            core::ptr::write_volatile((GPIOA + BSRR) as *mut u32, PA8_SOFT_MUTE);
+            core::ptr::write_volatile((GPIOB + BRR) as *mut u32, PB10_RELAY_EN);
+            core::ptr::write_volatile(SCB_AIRCR as *mut u32, 0x05FA_0004);
+            core::arch::asm!("dsb", "isb", options(nostack));
+            loop {
+                core::arch::asm!("nop", options(nomem, nostack));
+            }
+        }
+        core::ptr::write_volatile(FLASH_SR as *mut u32, FLASH_SR_CLR);
+        core::ptr::write_volatile(FLASH_CR as *mut u32, FLASH_CR_LOCK);
+        core::ptr::write_volatile(IWDG_KR as *mut u32, 0xAAAA);
+        core::arch::asm!("dsb", "isb", options(nostack));
+        if (primask & 1) == 0 {
+            core::arch::asm!("cpsie i", options(nomem, nostack));
+        }
+        (sr & FLASH_SR_ERR) == 0
+    }
+}
+
+/// Program 16-bit half-words into GD32F303 config Flash from SRAM with IRQs masked.
+#[link_section = ".data"]
+#[inline(never)]
+pub fn flash_program_halfwords_sram(dst_addr: u32, ptr: *const u16, count: usize) -> bool {
+    let byte_len = count.saturating_mul(2) as u32;
+    let end_addr = dst_addr.saturating_add(byte_len);
+    if (dst_addr & 1) != 0
+        || dst_addr < CONFIG_PAGE_A
+        || end_addr > CONFIG_PAGE_B + CONFIG_PAGE_SIZE as u32
+    {
+        return false;
+    }
+    let primask: u32;
+    // SAFETY: masks IRQs during single-bank Flash programming; range bounded to config pages.
+    unsafe {
+        core::arch::asm!("mrs {}, primask", "cpsid i", out(reg) primask, options(nomem, nostack));
+        core::ptr::write_volatile(IWDG_KR as *mut u32, 0xAAAA);
+
+        let cr = core::ptr::read_volatile(FLASH_CR as *const u32);
+        if (cr & FLASH_CR_LOCK) != 0 {
+            core::ptr::write_volatile(FLASH_KEYR as *mut u32, FLASH_KEY1);
+            core::ptr::write_volatile(FLASH_KEYR as *mut u32, FLASH_KEY2);
+        }
+        core::ptr::write_volatile(FLASH_SR as *mut u32, FLASH_SR_CLR);
+        core::ptr::write_volatile(FLASH_CR as *mut u32, FLASH_CR_PG);
+
+        let mut ok = true;
+        let mut i = 0usize;
+        while i < count {
+            if (i & 63) == 0 {
+                core::ptr::write_volatile(IWDG_KR as *mut u32, 0xAAAA);
+            }
+            let val = core::ptr::read(ptr.add(i));
+            let target = (dst_addr + (i as u32) * 2) as *mut u16;
+            core::ptr::write_volatile(target, val);
+            core::arch::asm!("dsb", "isb", options(nostack));
+
+            let mut timeout = FLASH_PROG_TIMEOUT;
+            while (core::ptr::read_volatile(FLASH_SR as *const u32) & FLASH_SR_BSY) != 0 && timeout > 0 {
+                timeout -= 1;
+            }
+            let sr = core::ptr::read_volatile(FLASH_SR as *const u32);
+            if (sr & FLASH_SR_BSY) != 0 {
+                // Bank still busy after timeout: NEVER re-enable IRQs or return to Flash.
+                core::ptr::write_volatile((GPIOA + BSRR) as *mut u32, PA8_SOFT_MUTE);
+                core::ptr::write_volatile((GPIOB + BRR) as *mut u32, PB10_RELAY_EN);
+                core::ptr::write_volatile(SCB_AIRCR as *mut u32, 0x05FA_0004);
+                core::arch::asm!("dsb", "isb", options(nostack));
+                loop {
+                    core::arch::asm!("nop", options(nomem, nostack));
+                }
+            }
+            core::ptr::write_volatile(FLASH_SR as *mut u32, FLASH_SR_CLR);
+            if (sr & FLASH_SR_ERR) != 0 {
+                ok = false;
+                break;
+            }
+            i += 1;
+        }
+
+        core::ptr::write_volatile(FLASH_CR as *mut u32, FLASH_CR_LOCK);
+        core::ptr::write_volatile(IWDG_KR as *mut u32, 0xAAAA);
+        core::arch::asm!("dsb", "isb", options(nostack));
+        if (primask & 1) == 0 {
+            core::arch::asm!("cpsie i", options(nomem, nostack));
+        }
+        ok
+    }
+}
+
+fn page_base(page_idx: u8) -> Option<u32> {
+    match page_idx {
+        0 => Some(CONFIG_PAGE_A),
+        1 => Some(CONFIG_PAGE_B),
+        _ => None,
+    }
+}
+
+/// Compensate `TICKS_MS` for SysTick interrupts missed while IRQs were masked during SRAM Flash ops.
+fn compensate_millis<F: FnOnce() -> bool>(f: F) -> bool {
+    const CYCLES_PER_MS: u32 = 72_000;
+    let c0 = r32(DWT_CYCCNT);
+    let t0 = millis();
+    let ok = f();
+    let c1 = r32(DWT_CYCCNT);
+    let t1 = millis();
+    let elapsed_ms = c1.wrapping_sub(c0) / CYCLES_PER_MS;
+    let observed_ms = t1.wrapping_sub(t0);
+    if elapsed_ms > observed_ms {
+        TICKS_MS.fetch_add(elapsed_ms - observed_ms, Ordering::Relaxed);
+    }
+    ok
+}
+
 /// [`Board`] implementation binding `s32-core` to the GD32F303 hardware.
 pub struct S32Board;
+
+impl FlashStorage for S32Board {
+    fn read_page(&mut self, page_idx: u8, offset: usize, out: &mut [u8]) -> bool {
+        let Some(base) = page_base(page_idx) else {
+            return false;
+        };
+        if offset.saturating_add(out.len()) > CONFIG_PAGE_SIZE {
+            return false;
+        }
+        let src = (base as usize + offset) as *const u8;
+        for (i, b) in out.iter_mut().enumerate() {
+            // SAFETY: address is strictly within the mapped 4 KiB config Flash region.
+            *b = unsafe { core::ptr::read_volatile(src.add(i)) };
+        }
+        true
+    }
+
+    fn erase_page(&mut self, page_idx: u8) -> bool {
+        let Some(base) = page_base(page_idx) else {
+            return false;
+        };
+        compensate_millis(|| flash_erase_page_sram(base))
+    }
+
+    fn program_halfwords(&mut self, page_idx: u8, offset: usize, data: &[u16]) -> bool {
+        let Some(base) = page_base(page_idx) else {
+            return false;
+        };
+        if (offset & 1) != 0 || offset.saturating_add(data.len().saturating_mul(2)) > CONFIG_PAGE_SIZE {
+            return false;
+        }
+        compensate_millis(|| flash_program_halfwords_sram(base + offset as u32, data.as_ptr(), data.len()))
+    }
+}
 
 impl Board for S32Board {
     fn millis(&mut self) -> u32 {
@@ -364,5 +560,21 @@ impl Board for S32Board {
 
     fn feed_watchdog(&mut self) {
         iwdg_feed();
+    }
+
+    fn flash_read_page(&mut self, page_idx: u8, offset: usize, out: &mut [u8]) -> bool {
+        <Self as FlashStorage>::read_page(self, page_idx, offset, out)
+    }
+
+    fn flash_erase_page(&mut self, page_idx: u8) -> bool {
+        <Self as FlashStorage>::erase_page(self, page_idx)
+    }
+
+    fn flash_program_halfwords(&mut self, page_idx: u8, offset: usize, data: &[u16]) -> bool {
+        <Self as FlashStorage>::program_halfwords(self, page_idx, offset, data)
+    }
+
+    fn request_reboot(&mut self) {
+        system_reset();
     }
 }

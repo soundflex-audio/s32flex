@@ -54,6 +54,14 @@ impl PhantomRamp {
         self.len
     }
 
+    /// Cancel pending unapplied +48 V turn-on requests while preserving already-applied channels.
+    pub fn cancel_pending(&mut self) {
+        self.want = self.applied;
+        self.queued = 0;
+        self.head = 0;
+        self.len = 0;
+    }
+
     /// Record a request; returns immediately (the protocol echo must not wait).
     pub fn request(&mut self, ch: usize, on: bool) {
         if ch >= CHANNELS {

@@ -73,13 +73,14 @@ module tb_integrated;
  reg  loop_aa = 0; // 1 = loop Port A TX -> Port A RX
  reg  loop_bb = 0; // 1 = loop Port B TX -> Port B RX
  reg  inj_a_en = 0; reg [2:0] inj_a = 0;
+ reg  inj_b_en = 0; reg [2:0] inj_b = 0;
 
  wire a_crs = inj_a_en ? inj_a[2] : (loop_aa ? a_txen : (loop_ab ? b_txen : 1'b0));
  wire a_rx0 = inj_a_en ? inj_a[0] : (loop_aa ? a_txd0 : (loop_ab ? b_txd0 : 1'b0));
  wire a_rx1 = inj_a_en ? inj_a[1] : (loop_aa ? a_txd1 : (loop_ab ? b_txd1 : 1'b0));
- wire b_crs = loop_bb ? b_txen : (loop_ab ? a_txen : 1'b0);
- wire b_rx0 = loop_bb ? b_txd0 : (loop_ab ? a_txd0 : 1'b0);
- wire b_rx1 = loop_bb ? b_txd1 : (loop_ab ? a_txd1 : 1'b0);
+ wire b_crs = inj_b_en ? inj_b[2] : (loop_bb ? b_txen : (loop_ab ? a_txen : 1'b0));
+ wire b_rx0 = inj_b_en ? inj_b[0] : (loop_bb ? b_txd0 : (loop_ab ? a_txd0 : 1'b0));
+ wire b_rx1 = inj_b_en ? inj_b[1] : (loop_bb ? b_txd1 : (loop_ab ? a_txd1 : 1'b0));
 
  wire [11:0] unused_aux;
  top dut(
@@ -300,6 +301,51 @@ module tb_integrated;
   end
  endtask
 
+ // Generic valid-FCS RMII frame injector on Port A (port_sel=0) or Port B (port_sel=1)
+ reg [7:0] inj_buf[0:127];
+ task automatic inject_good_frame(input port_sel, input integer nbytes);
+  integer b, db;
+  reg [31:0] fcs_crc;
+  reg [7:0] cur;
+  reg [1:0] d2;
+  begin
+   fcs_crc = 32'hffffffff;
+   if (!port_sel) begin inj_a_en = 1; inj_a = 0; end
+   else           begin inj_b_en = 1; inj_b = 0; end
+   @(posedge dut.clk);
+   for (b = 0; b < 7; b = b + 1) for (db = 0; db < 4; db = db + 1) begin
+    if (!port_sel) inj_a = 3'b101; else inj_b = 3'b101;
+    @(posedge dut.clk);
+   end
+   for (db = 0; db < 3; db = db + 1) begin
+    if (!port_sel) inj_a = 3'b101; else inj_b = 3'b101;
+    @(posedge dut.clk);
+   end
+   if (!port_sel) inj_a = 3'b111; else inj_b = 3'b111;
+   @(posedge dut.clk);
+   for (b = 0; b < nbytes; b = b + 1) begin
+    cur = inj_buf[b];
+    for (db = 0; db < 4; db = db + 1) begin
+     d2 = cur[db*2 +: 2];
+     fcs_crc = crc2(fcs_crc, d2);
+     if (!port_sel) inj_a = {1'b1, d2}; else inj_b = {1'b1, d2};
+     @(posedge dut.clk);
+    end
+   end
+   for (b = 0; b < 4; b = b + 1) begin
+    for (db = 0; db < 4; db = db + 1) begin
+     d2 = ~fcs_crc[1:0];
+     fcs_crc = fcs_crc >> 2;
+     if (!port_sel) inj_a = {1'b1, d2}; else inj_b = {1'b1, d2};
+     @(posedge dut.clk);
+    end
+   end
+   if (!port_sel) inj_a = 0; else inj_b = 0;
+   @(posedge dut.clk); @(posedge dut.clk);
+   if (!port_sel) inj_a_en = 0; else inj_b_en = 0;
+  end
+ endtask
+
  // Frame injector on Port A with deliberate bad FCS
  task automatic inject_bad_fcs_a();
   integer b, db;
@@ -322,6 +368,64 @@ module tb_integrated;
    end
    inj_a = 0; @(posedge dut.clk); @(posedge dut.clk);
    inj_a_en = 0;
+  end
+ endtask
+
+ // Monitor for P0-1 regression: record when gain_toggle is consumed on slot == 5
+ reg saw_gain_slot5 = 0;
+ always @(posedge pll_out) begin
+  if ((dut.audio.gs[1] != dut.audio.gs[2]) && (dut.audio.slot == 4'd5))
+   saw_gain_slot5 <= 1'b1;
+ end
+
+ // Simultaneous valid-FCS dual-port injector (Port A from inj_buf, Port B from inj_buf_b)
+ reg [7:0] inj_buf_b[0:127];
+ task automatic inject_good_frame_dual(input integer nbytes);
+  integer b, db;
+  reg [31:0] crc_a, crc_b;
+  reg [7:0] cur_a, cur_b;
+  reg [1:0] d2_a, d2_b;
+  begin
+   crc_a = 32'hffffffff;
+   crc_b = 32'hffffffff;
+   inj_a_en = 1; inj_a = 0;
+   inj_b_en = 1; inj_b = 0;
+   @(posedge dut.clk);
+   for (b = 0; b < 7; b = b + 1) for (db = 0; db < 4; db = db + 1) begin
+    inj_a = 3'b101; inj_b = 3'b101;
+    @(posedge dut.clk);
+   end
+   for (db = 0; db < 3; db = db + 1) begin
+    inj_a = 3'b101; inj_b = 3'b101;
+    @(posedge dut.clk);
+   end
+   inj_a = 3'b111; inj_b = 3'b111;
+   @(posedge dut.clk);
+   for (b = 0; b < nbytes; b = b + 1) begin
+    cur_a = inj_buf[b];
+    cur_b = inj_buf_b[b];
+    for (db = 0; db < 4; db = db + 1) begin
+     d2_a = cur_a[db*2 +: 2];
+     d2_b = cur_b[db*2 +: 2];
+     crc_a = crc2(crc_a, d2_a);
+     crc_b = crc2(crc_b, d2_b);
+     inj_a = {1'b1, d2_a};
+     inj_b = {1'b1, d2_b};
+     @(posedge dut.clk);
+    end
+   end
+   for (b = 0; b < 4; b = b + 1) begin
+    for (db = 0; db < 4; db = db + 1) begin
+     d2_a = ~crc_a[1:0]; crc_a = crc_a >> 2;
+     d2_b = ~crc_b[1:0]; crc_b = crc_b >> 2;
+     inj_a = {1'b1, d2_a};
+     inj_b = {1'b1, d2_b};
+     @(posedge dut.clk);
+    end
+   end
+   inj_a = 0; inj_b = 0;
+   @(posedge dut.clk); @(posedge dut.clk);
+   inj_a_en = 0; inj_b_en = 0;
   end
  endtask
 
@@ -534,8 +638,386 @@ module tb_integrated;
   check(aes_cs_done && aes_cs_byte0 == 8'h91, "AES3_A_TXP BMC-decoded Channel Status Byte 0 == 0x91");
   $display("PASS [9] AES3_A_TXP BMC-decoded Channel Status Byte 0 == 0x%02x verified", aes_cs_byte0);
 
+  // ==================== TRI-PROTOCOL HARDWARE SMOKE TESTS ====================
+
+  // TEST 10: REG_CAP_ID, REG_TX_CTRL busy-safe/abort/egress SFD timestamping
+  spi_r32(REG_CAP_ID, r);
+  check(r == REG_CAP_TRI_V1, "REG_CAP_ID == 0x54524901");
+  // Stop SG streams first so Port A/B are quiet for control tests
+  spi_w32(REG_TX_TABLE_BASE + 0, 32'd0);
+  spi_w32(REG_RX_TABLE_BASE + 0, 32'd0);
+  spi_w32(REG_ACT_CTRL, 32'd2);
+  #45000;
+  // Invalid length (< 60) must reject with tx_aborted=1 and sending=0
+  spi_w32(REG_TX_CTRL, 32'd40);
+  spi_r32(REG_TX_CTRL, r);
+  check(r[0] == 1'b0 && r[1] == 1'b1, "REG_TX_CTRL rejects len<60 with tx_aborted=1");
+  spi_w32(REG_SMART_CLR, 32'h0000_0020); // clear tx_aborted
+  spi_r32(REG_TX_CTRL, r);
+  check(r[1] == 1'b0, "REG_SMART_CLR[5] clears tx_aborted");
+  // Valid submit with tx_ts_arm=1 captures sticky egress SFD timestamp
+  spi_r64_tick(tk0);
+  spi_w32(REG_TX_CTRL, (32'd1 << 27) | 32'd60); // Port A, len 60, tx_ts_arm=1
+  // Busy-safe: immediate second write while sending must be ignored (not set tx_aborted)
+  spi_w32(REG_TX_CTRL, 32'd40);
+  #25000;
+  spi_r32(REG_SMART_STAT, r);
+  check(r[27] == 1'b1 && r[28] == 1'b0, "tx_ts_valid=1 on Port A after tx_ts_arm frame");
+  spi_r32(REG_TX_TS_LO, r); spi_r32(REG_TX_TS_HI, r2);
+  rx_ts = {r2, r};
+  check(rx_ts > tk0 && (rx_ts - tk0) < 3000, "Egress SFD timestamp within expected range");
+  // Second tx_ts_arm while tx_ts_valid==1 must be rejected with tx_aborted=1
+  spi_w32(REG_TX_CTRL, (32'd1 << 27) | 32'd60);
+  spi_r32(REG_TX_CTRL, r);
+  check(r[0] == 1'b0 && r[1] == 1'b1, "REG_TX_CTRL rejects tx_ts_arm while tx_ts_valid==1");
+  spi_w32(REG_SMART_CLR, 32'h0000_0028); // clear tx_ts_valid & tx_aborted
+  spi_r32(REG_SMART_STAT, r);
+  check(r[27] == 1'b0, "REG_SMART_CLR[3] clears tx_ts_valid");
+  $display("PASS [10] REG_CAP_ID, REG_TX_CTRL busy/abort, and egress SFD TS verified");
+
+  // TEST 11: 0x88DD isolation, wire-FCS broadcast mirror, and MAC_S self-echo bridge kill
+  loop_ab = 0;
+  // Drain any queued control RX frames
+  for (i = 0; i < 8; i = i + 1) spi_w32(REG_RX_CTRL, 32'd1);
+  // Clear all smart flags & enable switch_fwd_en + ip_ctrl_rx_en
+  spi_w32(REG_SMART_CLR, 32'h0000_0fff);
+  spi_w32(REG_TRI_CTRL, (32'd1 << 8) | (32'd1 << 4)); // ip_ctrl_rx_en=1, switch_fwd_en=1
+  // Inject valid-FCS EtherType 0x88DD frame on Port A -> must set a50_cand_a, NOT eth_seen_a, NOT ctrl FIFO
+  for (i = 0; i < 64; i = i + 1) inj_buf[i] = 8'h11 + i[7:0];
+  for (i = 0; i < 6; i = i + 1) inj_buf[i] = 8'hff;
+  inj_buf[6]=8'h00; inj_buf[7]=8'h11; inj_buf[8]=8'h22; inj_buf[9]=8'h33; inj_buf[10]=8'h44; inj_buf[11]=8'h55;
+  inj_buf[12]=8'h88; inj_buf[13]=8'hdd;
+  inject_good_frame(1'b0, 64);
+  #2000;
+  spi_r32(REG_SMART_BCAST, r);
+  spi_r32(REG_RX_CTRL, r2);
+  check(r[27] == 1'b1 && r[25] == 1'b0 && r2[15:12] == 4'd0, "0x88DD sets a50_cand_a only (no eth_seen_a, no ctrl FIFO)");
+  // Inject identical non-self broadcast ARP on Port A then Port B -> must latch dup_bcast_alert + eth_seen_a/b
+  inj_buf[12]=8'h08; inj_buf[13]=8'h06; inj_buf[20]=8'haa;
+  inject_good_frame(1'b0, 64);
+  #2000;
+  spi_r32(REG_SMART_BCAST, r);
+  check(r[25] == 1'b1 && r[7:0] == 8'd1, "Port A broadcast increments bcast_uniq_a and sets eth_seen_a");
+  inject_good_frame(1'b1, 64);
+  #2000;
+  spi_r32(REG_SMART_STAT, r);
+  spi_r32(REG_SMART_BCAST, r2);
+  check(r[1] == 1'b1 && r2[26] == 1'b1 && r2[15:8] == 8'd1, "Mirrored wire-FCS broadcast latches dup_bcast_alert");
+  // Inject self-echo from MAC_S (MAC_M ^ 0x0080_0000_0000 = 02:E7:aa:bb:cc:dd) -> probe_echo_lock + bridge_idle
+  spi_w32(REG_SMART_CLR, 32'h0000_0082); // clear dup_bcast & probe_echo
+  inj_buf[6]=8'h02; inj_buf[7]=8'he7; inj_buf[8]=8'haa; inj_buf[9]=8'hbb; inj_buf[10]=8'hcc; inj_buf[11]=8'hdd;
+  inj_buf[20]=8'h55;
+  inject_good_frame(1'b0, 64);
+  #2000;
+  spi_r32(REG_SMART_BCAST, r);
+  check(r[16] == 1'b1 && r[24] == 1'b1, "MAC_S self-echo latches probe_echo_lock and keeps bridge_idle");
+  spi_w32(REG_TRI_CTRL, 32'd0);
+  spi_w32(REG_SMART_CLR, 32'h0000_0fff);
+  for (i = 0; i < 8; i = i + 1) spi_w32(REG_RX_CTRL, 32'd1);
+  $display("PASS [11] 0x88DD isolation, wire-FCS mirror alert, and MAC_S self-echo kill verified");
+
+  // TEST 12: Slot-preserving bank swap (unchanged Port A stream 0 preserves queue across LAG promotion)
+  loop_ab = 1;
+  // Program stream 0 on Port A in shadow bank & swap it active
+  spi_w32(REG_TX_TABLE_BASE + 0, (32'd4 << 4) | 32'd1); // en=1, port=A, fpp=8, ch=4
+  spi_w32(REG_TX_TABLE_BASE + 1, 32'h0267aabb);
+  spi_w32(REG_TX_TABLE_BASE + 2, 32'hccdd0022);
+  spi_w32(REG_TX_TABLE_BASE + 4, 32'h03020100);
+  spi_w32(REG_ACT_CTRL, 32'd2);
+  #250000;
+  // Mirror identical stream 0 + add stream 1 on Port B into shadow bank, then swap
+  spi_w32(REG_TX_TABLE_BASE + 0, (32'd4 << 4) | 32'd1);
+  spi_w32(REG_TX_TABLE_BASE + 1, 32'h0267aabb);
+  spi_w32(REG_TX_TABLE_BASE + 2, 32'hccdd0022);
+  spi_w32(REG_TX_TABLE_BASE + 4, 32'h03020100);
+  spi_w32(REG_TX_TABLE_BASE + 16 + 0, (32'd4 << 4) | 32'd3); // en=1, port=B, fpp=8, ch=4
+  spi_w32(REG_TX_TABLE_BASE + 16 + 1, 32'h0267aabb);
+  spi_w32(REG_TX_TABLE_BASE + 16 + 2, 32'hccdd0023);
+  spi_w32(REG_TX_TABLE_BASE + 16 + 4, 32'h07060504);
+  spi_w32(REG_ACT_CTRL, 32'd2);
+  #300000;
+  spi_r32(REG_CNT_TX_LOST_A, r);
+  spi_r32(REG_SMART_BCAST, r2);
+  check(r == 32'd0 && r2[18] == 1'b0, "Slot-preserving swap kept Port A stream 0 with 0 lost and bank_busy=0");
+  // Disable SG TX streams cleanly
+  spi_w32(REG_TX_TABLE_BASE + 0, 32'd0);
+  spi_w32(REG_TX_TABLE_BASE + 16 + 0, 32'd0);
+  spi_w32(REG_ACT_CTRL, 32'd2);
+  #45000;
+  $display("PASS [12] Slot-preserving bank swap verified");
+
+  // TEST 13: Bank 0/1 synchronized REG_GAIN_EXEC (incl. ch0 phase==0) & dig_mute
+  // Stage ch0 (Bank 0) to 1.0x (0x100000) and ch16 (Bank 1) to 2.0x (0x200000)
+  spi_w32(REG_GAIN_TARGET, 32'h00100000);
+  spi_w32(REG_GAIN_COMMIT, (32'd1 << 29) | (32'd0 << 24) | 32'd0);
+  spi_w32(REG_GAIN_TARGET, 32'h00200000);
+  spi_w32(REG_GAIN_COMMIT, (32'd1 << 29) | (32'd16 << 24) | 32'd0);
+  spi_r32(REG_GAIN_EXEC, r);
+  // Arm both Bank 0 and Bank 1 at phys_sample + 4
+  spi_w32(REG_GAIN_EXEC, (32'd3 << 16) | ((r[15:0] + 16'd4) & 16'hffff));
+  spi_r32(REG_GAIN_EXEC, r2);
+  check(r2[16] == 1'b1 && r2[17] == 1'b1, "REG_GAIN_EXEC shows pending_b0=1 & pending_b1=1");
+  #160000; // ~8 audio samples
+  spi_r32(REG_GAIN_EXEC, r2);
+  check(r2[16] == 1'b0 && r2[17] == 1'b0, "REG_GAIN_EXEC pending_b0/b1 cleared after target phys_sample");
+  // Trigger meter snapshot twice to read fresh post-commit input peaks for ch0 & ch16
+  spi_w32(REG_METER_CTRL, 32'd1); #45000;
+  spi_w32(REG_METER_CTRL, 32'd1); #45000;
+  spi_r32(REG_METER_BASE + 0, r);
+  spi_r32(REG_METER_BASE + 16, r2);
+  // adc_val[0]=0x100000 * 1.0 = 0x100000; adc_val[16]=0x110000 * 2.0 = 0x220000
+  check(r == 32'h00100000 && r2 == 32'h00220000, "Bank 0 ch0 & Bank 1 ch16 staged gains committed cleanly");
+  $display("PASS [13] Bank 0/1 REG_GAIN_EXEC synchronized commit verified");
+
+  // TEST 14: AES67 TX -> RX loopback with 28-ch clamp (base=24, count=8 -> outputs 24..27) + atomic shadow commit
+  loop_ab = 1;
+  spi_w32(REG_AES67_SRC_IP, 32'hc0a8010a);     // 192.168.1.10
+  spi_w32(REG_AES67_TX_MCAST, 32'hef450001);   // 239.69.0.1
+  spi_w32(REG_AES67_TX_PTP_OFF, 32'h00010000); // ptp_off = 0x10000
+  spi_w32(REG_AES67_TX_CFG, (32'd5004 << 16) | (32'd98 << 8)); // port 5004, PT 98, en=0
+  spi_w32(REG_AES67_RX_PT, 32'h00000062);      // slot 0 expects PT 98
+  // Match RX offset so rtp_ts - rx_off = now - 48 -> compute rx_off = (phys_now + 0x10000) - now
+  spi_r32(REG_ST_NOW, st0);
+  spi_r32(REG_GAIN_EXEC, r); // phys_now[15:0]
+  // Note: use exact dut.phys_now to set exact PTP->ST offset in sim
+  spi_w32(REG_AES67_RX_OFF0, (dut.phys_now + 32'h00010000) - st0);
+  // Slot 0: dst=239.69.0.1, port=5004, base=24, count=8, lat/4=24 (96 samples -> ahead=48)
+  spi_w32(REG_AES67_RX_BASE + 1, (32'd24 << 25) | (32'd8 << 21) | (32'd24 << 16) | 32'd5004);
+  spi_w32(REG_AES67_RX_BASE + 0, 32'hef450001);
+  // Enable primary_proto=1 (AES67) + aes67_tx_en=1 + ring_clear_req
+  spi_w32(REG_TRI_CTRL, (32'd1 << 12) | (32'd1 << 3) | 32'd1);
+  #200000; // wait for 8192-cycle ring clear (164 us)
+  spi_r32(REG_SMART_STAT, r);
+  check(r[31] == 1'b0, "ring_clearing finished cleanly");
+  // Atomic shadow commit of Stream 0 on Port A via REG_AES67_TX_SH + ACT_CTRL[2]=1
+  spi_w32(REG_AES67_TX_SH, 32'h00000001); // stream 0 enabled on Port A
+  spi_w32(REG_ACT_CTRL, 32'd6);           // swap_now=1 + apply_aes67_shadow=1
+  #2500000; // 2.5 ms (>= 2 AES67 1 ms packets + playback)
+  spi_r32(REG_AES67_TX_PKTS, r);
+  spi_r32(REG_AES67_RX_PKTS, r2);
+  check(r >= 32'd2 && r2 >= 32'd2, "AES67 TX->RX loopback passed 2+ packets (28-ch clamp base=24 count=8)");
+  spi_w32(REG_METER_CTRL, 32'd1); #45000;
+  spi_w32(REG_METER_CTRL, 32'd1); #45000;
+  spi_r32(REG_METER_BASE + 64, r); // output ch 24 (meter slot 40+24=64)
+  check(r > 32'd0, "AES67 RX output ch24 meter non-zero");
+  // Test dig_mute forces output meter to 0 while input meter stays non-zero
+  spi_w32(REG_TRI_CTRL, (32'd1 << 11) | (32'd1 << 3) | 32'd1); // dig_mute=1
+  #100000;
+  spi_w32(REG_METER_CTRL, 32'd1); #45000;
+  spi_w32(REG_METER_CTRL, 32'd1); #45000;
+  spi_r32(REG_METER_BASE + 64, r);
+  spi_r32(REG_METER_BASE + 0, r2);
+  check(r == 32'd0 && r2 > 32'd0, "dig_mute zeroes output ch24 while keeping input ch0 meter live");
+  $display("PASS [14] AES67 TX/RX 28-ch clamp, atomic shadow commit, and dig_mute verified");
+
+  // TEST 15: AES50 Port B forward/reverse cutover + pll_aux_inv & pll_unlock_sticky
+  spi_w32(REG_TRI_CTRL, (32'd1 << 10) | (32'd1 << 2) | 32'd2); // primary=AES50, aes50_en=1, aes50_port=B
+  #5000;
+  spi_r32(REG_SMART_BCAST, r);
+  check(r[17] == 1'b1 && r[19] == 1'b1 && r[31] == 1'b0, "AES50 forward cutover attached cleanly to Port B");
+  // Reverse cutover back to Ethernet
+  spi_w32(REG_TRI_CTRL, 32'd0);
+  #5000;
+  spi_r32(REG_SMART_BCAST, r);
+  check(r[17] == 1'b0 && r[31] == 1'b0, "AES50 reverse cutover returned cleanly to Ethernet");
+  // Verify pll_aux_inv polarity & pll_unlock_sticky (tb drives pll_aux=1, so pll_aux_inv=0 => unlocked, inv=1 => locked)
+  spi_w32(REG_TRI_CTRL, (32'd1 << 13)); // pll_aux_inv=1 -> pll_lock_n = 1^1 = 0 -> locked!
+  spi_w32(REG_SMART_CLR, (32'd1 << 11)); // clear pll_unlock_sticky
+  #500;
+  spi_r32(REG_SMART_STAT, r);
+  spi_r32(REG_SMART_BCAST, r2);
+  check(r[29] == 1'b1 && r2[30] == 1'b0, "pll_aux_inv=1 reports pll_locked=1 and clears pll_unlock_sticky");
+  spi_w32(REG_TRI_CTRL, 32'd0); // pll_aux_inv=0 -> unlocked -> latches pll_unlock_sticky=1
+  #500;
+  spi_r32(REG_SMART_STAT, r);
+  spi_r32(REG_SMART_BCAST, r2);
+  check(r[29] == 1'b0 && r2[30] == 1'b1, "Unlock latches pll_unlock_sticky=1");
+  $display("PASS [15] AES50 Port B forward/reverse cutover and pll_aux_inv/sticky verified");
+
+  // ==================== R1 CODE-REVIEW REGRESSION TESTS ====================
+
+  // TEST 16 (P0-1): Gain commit across all 16 arrival phases (explicitly hitting slot == 5)
+  begin : test_p0_1_gain_slot5
+   integer ph;
+   reg [23:0] exp_goal, exp_delta;
+   saw_gain_slot5 = 1'b0;
+   for (ph = 0; ph < 24; ph = ph + 1) begin
+    exp_goal  = 24'h00110000 + (ph[23:0] << 12);
+    exp_delta = 24'h00001000 + ph[23:0];
+    spi_w32(REG_GAIN_TARGET, {8'd0, exp_goal});
+    wait (dut.audio.slot == ph[3:0]);
+    @(posedge pll_out);
+    spi_w32(REG_GAIN_COMMIT, (32'd3 << 24) | {8'd0, exp_delta});
+    #2000;
+    check(dut.audio.g_ram[32 + 3] == exp_goal && dut.audio.g_ram[64 + 3] == exp_delta,
+          "P0-1 direct gain commit wrote BOTH goal and delta across all slot phases");
+   end
+   check(saw_gain_slot5 == 1'b1, "P0-1 direct gain commit sweep hit slot == 5 arrival phase");
+
+   saw_gain_slot5 = 1'b0;
+   for (ph = 0; ph < 24; ph = ph + 1) begin
+    exp_goal  = 24'h00120000 + (ph[23:0] << 12);
+    exp_delta = 24'h00002000 + ph[23:0];
+    spi_w32(REG_GAIN_TARGET, {8'd0, exp_goal});
+    wait (dut.audio.slot == ph[3:0]);
+    @(posedge pll_out);
+    spi_w32(REG_GAIN_COMMIT, (32'd1 << 29) | (32'd4 << 24) | {8'd0, exp_delta});
+    #2000;
+    check(dut.audio.g_ram[96 + 4] == exp_goal && dut.audio.g_ram[128 + 4] == exp_delta && dut.audio.stg_dirty[4] == 1'b1,
+          "P0-1 staged gain commit wrote BOTH stg_goal, stg_delta, and stg_dirty across all slot phases");
+   end
+   check(saw_gain_slot5 == 1'b1, "P0-1 staged gain commit sweep hit slot == 5 arrival phase");
+  end
+  $display("PASS [16] P0-1 gain commit 2-step state (slot == 5 direct & staged) verified");
+
+  // TEST 17 (P1-4): IGMP with IPv4 Router Alert (IHL=6) accepted to ctrl FIFO; invalid IHL/frag & AES67 IHL=6 rejected
+  loop_ab = 0;
+  for (i = 0; i < 8; i = i + 1) spi_w32(REG_RX_CTRL, 32'd1);
+  spi_w32(REG_TRI_CTRL, (32'd1 << 8) | 32'd1); // ip_ctrl_rx_en=1, primary_proto=1 (AES67)
+  for (i = 0; i < 64; i = i + 1) inj_buf[i] = 8'h00;
+  // Dst MAC 01:00:5e:00:00:01, Src MAC 00:11:22:33:44:66, EtherType 0x0800
+  inj_buf[0]=8'h01; inj_buf[1]=8'h00; inj_buf[2]=8'h5e; inj_buf[3]=8'h00; inj_buf[4]=8'h00; inj_buf[5]=8'h01;
+  inj_buf[6]=8'h00; inj_buf[7]=8'h11; inj_buf[8]=8'h22; inj_buf[9]=8'h33; inj_buf[10]=8'h44; inj_buf[11]=8'h66;
+  inj_buf[12]=8'h08; inj_buf[13]=8'h00;
+  // IPv4 Ver=4 IHL=6 (0x46), len=32 (24B IP hdr + 8B IGMP), flags/frag=0x0000, proto=2 (IGMP), dst=224.0.0.1
+  inj_buf[14]=8'h46; inj_buf[16]=8'h00; inj_buf[17]=8'h20;
+  inj_buf[20]=8'h00; inj_buf[21]=8'h00; inj_buf[22]=8'h01; inj_buf[23]=8'd2;
+  inj_buf[26]=8'hc0; inj_buf[27]=8'ha8; inj_buf[28]=8'h01; inj_buf[29]=8'h01;
+  inj_buf[30]=8'he0; inj_buf[31]=8'h00; inj_buf[32]=8'h00; inj_buf[33]=8'h01;
+  // Router Alert option (94 04 00 00) + IGMPv2 Query (11 64 ee 9b 00 00 00 00)
+  inj_buf[34]=8'h94; inj_buf[35]=8'h04; inj_buf[36]=8'h00; inj_buf[37]=8'h00;
+  inj_buf[38]=8'h11; inj_buf[39]=8'h64; inj_buf[40]=8'hee; inj_buf[41]=8'h9b;
+  inject_good_frame(1'b0, 60);
+  #3000;
+  spi_r32(REG_RX_CTRL, r);
+  check(r[15:12] == 4'd1 && r[10:0] == 11'd60, "P1-4 IGMPv2 with Router Alert (IHL=6) entered ctrl RX FIFO");
+  spi_read_ctrl_rx(42);
+  check(rx_frame[14] == 8'h46 && rx_frame[23] == 8'd2 && rx_frame[34] == 8'h94, "P1-4 IGMPv2 IHL=6 bytes intact");
+  spi_w32(REG_RX_CTRL, 32'd1);
+  // Invalid IHL=4 (0x44) must be rejected
+  inj_buf[14]=8'h44;
+  inject_good_frame(1'b0, 60);
+  #3000;
+  spi_r32(REG_RX_CTRL, r);
+  check(r[15:12] == 4'd0, "P1-4 IGMP with invalid IHL=4 rejected");
+  // Fragmented IHL=6 (MF=1) must be rejected
+  inj_buf[14]=8'h46; inj_buf[20]=8'h20;
+  inject_good_frame(1'b0, 60);
+  #3000;
+  spi_r32(REG_RX_CTRL, r);
+  check(r[15:12] == 4'd0, "P1-4 fragmented IGMP IHL=6 rejected");
+  // AES67 media RX with IHL=6 must remain strictly rejected (8'h45 only)
+  spi_r32(REG_AES67_RX_PKTS, r2);
+  inj_buf[14]=8'h46; inj_buf[20]=8'h40; inj_buf[23]=8'd17;
+  inj_buf[30]=8'hef; inj_buf[31]=8'h45; inj_buf[32]=8'h00; inj_buf[33]=8'h01;
+  inj_buf[36]=8'h13; inj_buf[37]=8'h8c; // 5004
+  inj_buf[42]=8'h80; inj_buf[43]=8'd98;
+  inject_good_frame(1'b0, 60);
+  #3000;
+  spi_r32(REG_AES67_RX_PKTS, r);
+  check(r == r2, "P1-4 AES67 media RX keeps strict IHL=5 (8'h45)");
+  $display("PASS [17] P1-4 IGMP Router Alert (IHL=6) accept & strict AES67 IHL=5 verified");
+
+  // TEST 18 (P1-1): Forward AES50 cutover racing with same-cycle Ethernet TX grant (while TX_EN is still 0)
+  loop_ab = 1;
+  spi_w32(REG_TRI_CTRL, (32'd1 << 8)); // ip_ctrl_rx_en=1, aes50_en=0
+  for (i = 0; i < 8; i = i + 1) spi_w32(REG_RX_CTRL, 32'd1);
+  for (i = 0; i < 60; i = i + 1) tx_frame[i] = 8'h00;
+  for (i = 0; i < 6; i = i + 1) tx_frame[i] = 8'hff;
+  tx_frame[6]=8'h02; tx_frame[7]=8'h67; tx_frame[8]=8'haa; tx_frame[9]=8'hbb; tx_frame[10]=8'hcc; tx_frame[11]=8'hdd;
+  tx_frame[12]=8'h88; tx_frame[13]=8'hb5; tx_frame[20]=8'h5a;
+  spi_write_ctrl_tx(60);
+  begin : test_p1_1_cutover_race
+   reg cutover_premature;
+   cutover_premature = 1'b0;
+   fork
+    begin
+     spi_w32(REG_TX_CTRL, 32'd60); // Port A, len 60
+    end
+    begin
+     wait (dut.ctrl_grant_a === 1'b1);
+     // Request AES50 cutover on Port A on the exact grant cycle (before TX_EN rises!)
+     @(posedge dut.clk);
+     dut.aes50_en   <= 1'b1;
+     dut.aes50_port <= 1'b0;
+     // Verify aes50_active never asserts while arb_a is non-IDLE
+     while (dut.arb_a != 3'd0) begin
+      @(posedge dut.clk);
+      if (dut.aes50_active) cutover_premature = 1'b1;
+     end
+    end
+   join
+   #15000;
+   check(!cutover_premature, "P1-1 aes50_active stayed 0 while Ethernet TX arb_a != ARB_IDLE");
+   check(dut.aes50_active === 1'b1 && dut.aes50_port_active === 1'b0, "P1-1 AES50 cutover completed cleanly after drain");
+   spi_r32(REG_RX_CTRL, r);
+   check(r[15:12] == 4'd1 && r[11] == 1'b1 && r[10:0] == 11'd60, "P1-1 in-flight Ethernet frame arrived intact on Port B");
+   spi_w32(REG_RX_CTRL, 32'd1);
+  end
+  spi_w32(REG_TRI_CTRL, 32'd0); // reverse cutover back to Ethernet
+  #5000;
+  check(dut.aes50_active === 1'b0, "P1-1 reverse cutover returned to Ethernet");
+  $display("PASS [18] P1-1 forward AES50 cutover arb+idle48 drain race verified");
+
+  // TEST 19 (P1-9): AES67 TX in-flight snapshot of src_ip / rtp_pt / udp_dport across mid-frame writes
+  loop_ab = 1;
+  spi_w32(REG_AES67_SRC_IP, 32'hc0a8010a);
+  spi_w32(REG_AES67_TX_CFG, (32'd5004 << 16) | (32'd98 << 8) | 32'h01);
+  spi_w32(REG_TRI_CTRL, (32'd1 << 3) | 32'd1); // aes67_tx_en=1, primary_proto=1
+  wait (dut.a67tx.st == 2'd1); // ST_PRE right after grant
+  check(dut.a67tx.cur_src_ip == 32'hc0a8010a && dut.a67tx.cur_pt == 8'd98 && dut.a67tx.cur_udp_dport == 16'd5004,
+        "P1-9 AES67 TX latched initial src_ip/pt/dport at grant");
+  // Mutate live registers mid-frame (1206 B frame ~96.5 us >> 26 us for 2 SPI writes)
+  spi_w32(REG_AES67_SRC_IP, 32'h0a000001);
+  spi_w32(REG_AES67_TX_CFG, (32'd5006 << 16) | (32'd99 << 8) | 32'h01);
+  check(dut.a67tx.st == 2'd2 && dut.a67tx.cur_src_ip == 32'hc0a8010a &&
+        dut.a67tx.cur_pt == 8'd98 && dut.a67tx.cur_udp_dport == 16'd5004,
+        "P1-9 mid-frame SPI writes did not tear in-flight AES67 header snapshot");
+  // Wait for next packet grant and verify it picks up the updated values
+  wait (dut.a67tx.st == 2'd0);
+  wait (dut.a67tx.st == 2'd1);
+  check(dut.a67tx.cur_src_ip == 32'h0a000001 && dut.a67tx.cur_pt == 8'd99 && dut.a67tx.cur_udp_dport == 16'd5006,
+        "P1-9 subsequent AES67 packet latched updated src_ip/pt/dport cleanly");
+  spi_w32(REG_TRI_CTRL, 32'd0);
+  #120000;
+  $display("PASS [19] P1-9 AES67 TX grant-cycle header snapshot verified");
+
+  // TEST 20 (P2-1): Switch storm bucket tokens==1 simultaneous dual-port arbitration
+  loop_ab = 0;
+  spi_w32(REG_SMART_CLR, 32'h0000_0fff);
+  spi_w32(REG_TRI_CTRL, (32'd1 << 4)); // switch_fwd_en=1
+  #2000;
+  spi_r32(REG_SW_BCAST_DROP, r2);
+  for (i = 0; i < 64; i = i + 1) begin inj_buf[i] = 8'h20 + i[7:0]; inj_buf_b[i] = 8'h60 + i[7:0]; end
+  for (i = 0; i < 6; i = i + 1) begin inj_buf[i] = 8'hff; inj_buf_b[i] = 8'hff; end
+  // Distinct non-self src MACs, EtherType 0x0806 (storm-subject broadcast)
+  inj_buf[6]=8'h00;   inj_buf[7]=8'haa;   inj_buf[8]=8'h11;   inj_buf[9]=8'h22;   inj_buf[10]=8'h33;   inj_buf[11]=8'h01;
+  inj_buf_b[6]=8'h00; inj_buf_b[7]=8'hbb; inj_buf_b[8]=8'h11; inj_buf_b[9]=8'h22; inj_buf_b[10]=8'h33; inj_buf_b[11]=8'h02;
+  inj_buf[12]=8'h08;   inj_buf[13]=8'h06;
+  inj_buf_b[12]=8'h08; inj_buf_b[13]=8'h06;
+  dut.sw.tokens  = 6'd1;
+  dut.sw.ref_cnt = 17'd0;
+  dut.sw.tok_rr  = 1'b0;
+  inject_good_frame_dual(64);
+  #2000;
+  spi_r32(REG_SW_BCAST_DROP, r);
+  check(dut.sw.tokens == 6'd0 && dut.sw.tok_rr == 1'b1 && r == r2 + 32'd1,
+        "P2-1 tokens==1 simultaneous burst granted only 1 direction and counted 1 drop (round 1)");
+  // Round 2: priority alternates
+  inj_buf[20] = 8'h91; inj_buf_b[20] = 8'h92;
+  dut.sw.tokens  = 6'd1;
+  dut.sw.ref_cnt = 17'd0;
+  inject_good_frame_dual(64);
+  #2000;
+  spi_r32(REG_SW_BCAST_DROP, r);
+  check(dut.sw.tokens == 6'd0 && dut.sw.tok_rr == 1'b0 && r == r2 + 32'd2,
+        "P2-1 tokens==1 simultaneous burst toggled priority and counted 2nd drop (round 2)");
+  spi_w32(REG_TRI_CTRL, 32'd0);
+  $display("PASS [20] P2-1 storm bucket single-token dual-port arbitration verified");
+
   if (errors == 0) begin
    $display("ALL 9 INTEGRATED FPGA TESTS PASSED");
+   $display("ALL 20 TRI-PROTOCOL + LEGACY + R1 REGRESSION FPGA TESTS PASSED");
   end else begin
    $display("INTEGRATED FPGA TESTS FAILED: %0d errors", errors);
    $fatal(1);

@@ -58,27 +58,59 @@ module outputs(
  output aes_b
 );
  initial begin da = 0; adat = 0; end
- reg [23:0] ram[0:63];
+ // Single-read-port registered 64x24 double-bank in 1 DP16KD (0 DPR16X4).
+ (* ram_style = "block" *) reg [23:0] ram[0:63];
+ reg [23:0] ram_q = 0;
  integer i;
  initial for (i = 0; i < 64; i = i + 1) ram[i] = 0;
 
- wire [23:0] left  = ram[{~bank, 2'b00, phase[9:7]}];
- wire [23:0] right = ram[{~bank, 2'b01, phase[9:7]}];
  reg [23:0] lo = 0, hi = 0;
  reg [2:0] chan = 0, group_no = 0, sub = 0;
  reg [23:0] bits = 0;
  wire [7:0] bitno = phase[9:2];
 
- aes_tx a(clk, phase, ram[{~bank, 4'b1100, phase[9]}], aes_a);
- aes_tx b(clk, phase, ram[{~bank, 4'b1101, phase[9]}], aes_b);
+ reg [23:0] r_left = 0, r_right = 0, r_adat = 0, r_aes_a = 0, r_aes_b = 0;
+ wire       wrap_bank    = (phase[9:2] == 8'hff) || (phase[9:2] == 8'hfe);
+ wire       r_bank_next  = wrap_bank ? bank : ~bank;
+ wire [2:0] next_da_slot = (phase[6:2] == 5'd31) ? (phase[9:7] + 3'd1) : phase[9:7];
+ wire       next_aes_sub = ~phase[9];
+ wire [4:0] adat_r_ch    = (bitno < 8'd16) ? 5'd16 : {2'b10, chan + 3'd1};
+
+ // 4-phase registered BRAM read schedule (1-cycle latency: addr on slot k -> data latched on slot k+1)
+ reg [5:0] ram_raddr;
+ always @* begin
+  case (phase[1:0])
+   2'd0:    ram_raddr = {r_bank_next, 2'b00, next_da_slot};
+   2'd1:    ram_raddr = {r_bank_next, 2'b01, next_da_slot};
+   2'd2:    ram_raddr = {r_bank_next, 3'b110, (phase[2] ? 1'b1 : 1'b0), next_aes_sub};
+   default: ram_raddr = {~bank, adat_r_ch};
+  endcase
+ end
+
+ aes_tx a(clk, phase, r_aes_a, aes_a);
+ aes_tx b(clk, phase, r_aes_b, aes_b);
 
  always @(posedge clk) begin
   if (we) ram[{bank, ch}] <= sample;
+  ram_q <= ram[ram_raddr];
+
+  case (phase[1:0])
+   2'd0: r_adat  <= ram_q;
+   2'd1: r_left  <= ram_q;
+   2'd2: r_right <= ram_q;
+   2'd3: begin
+    if (phase[8:3] == 6'd63) begin
+     if (!phase[2]) r_aes_a <= ram_q;
+     else           r_aes_b <= ram_q;
+    end
+   end
+  endcase
+
   if (phase[1:0] == 2'd0) begin
    if (phase[6:2] == 5'd0) begin
-    da <= {right[23], left[23]};
-    lo <= left << 1;
-    hi <= right << 1;
+    da <= {r_right[23], r_left[23]};
+    lo <= r_left << 1;
+    hi <= r_right << 1;
    end else begin
     da <= {hi[23], lo[23]};
     lo <= lo << 1;
@@ -88,14 +120,14 @@ module outputs(
    if (bitno < 8'd16) begin
     chan <= 0; group_no <= 0; sub <= 0;
     if (bitno == 8'd10 || bitno == 8'd15) adat <= ~adat;
-    bits <= ram[{~bank, 5'd16}];
+    bits <= ram_q; // ram_q holds adat_r_ch fetched on phase[1:0]==3
    end else if (sub == 3'd4) begin
     adat <= ~adat;
     sub  <= 0;
     if (group_no == 3'd5) begin
      group_no <= 0;
      chan     <= chan + 3'd1;
-     bits     <= ram[{~bank, 2'b10, chan + 3'd1}];
+     bits     <= ram_q;
     end else begin
      group_no <= group_no + 3'd1;
     end

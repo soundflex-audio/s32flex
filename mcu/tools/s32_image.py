@@ -8,7 +8,8 @@ Implements the stock S32 USB-HID bootloader image format:
       0x24: u32 LE STM32 hardware CRC-32 (poly 0x04C11DB7, init 0xFFFFFFFF, MSB-first per word)
             computed over plain[0x00..0x20] + [tag_word, marker_word] + plain[0x28..aligned_len]
       0x28: u32 LE marker 0x5A547962 (b"byTZ")
-  - Image is zero-padded to whole 2048-byte flash erase blocks (max 248 KiB).
+  - Image is zero-padded to whole 2048-byte flash erase blocks (max 244 KiB;
+    the top 4 KiB 0x0803F000..0x0803FFFF is reserved for dual-page config).
   - Encrypted update file XORs each 2048-byte block from offset 0 with the user-supplied key.
 """
 import argparse
@@ -18,7 +19,7 @@ from pathlib import Path
 
 HDR_OFF = 0x1C
 BLOCK_SIZE = 2048
-APP_MAX_BYTES = 248 * 1024
+APP_MAX_BYTES = 244 * 1024
 MARKER = 0x5A547962
 
 
@@ -62,6 +63,8 @@ def cmd_pack(args) -> int:
         sys.exit("error: raw image reserved header words 0x1C..0x2B must be zero")
 
     padded_len = ((len(raw) + BLOCK_SIZE - 1) // BLOCK_SIZE) * BLOCK_SIZE
+    if padded_len > APP_MAX_BYTES:
+        sys.exit(f"error: padded image size {padded_len} B exceeds {APP_MAX_BYTES}")
     plain = bytearray(padded_len)
     plain[:len(raw)] = raw
 
@@ -88,12 +91,12 @@ def cmd_pack(args) -> int:
 
 def cmd_verify(args) -> int:
     plain = Path(args.plain).read_bytes()
-    if len(plain) < 0x100:
-        sys.exit("error: image too small")
+    if len(plain) < 0x100 or len(plain) > APP_MAX_BYTES:
+        sys.exit(f"error: image size {len(plain)} B outside 0x100..{APP_MAX_BYTES}")
     tag, length, stored_crc, marker = struct.unpack_from("<4sIII", plain, HDR_OFF)
     if marker != MARKER:
         sys.exit(f"error: bad marker {marker:#010x}, expected {MARKER:#010x}")
-    if length < 0x100 or ((length + 3) & ~3) > len(plain):
+    if length < 0x100 or length > APP_MAX_BYTES or ((length + 3) & ~3) > len(plain):
         sys.exit(f"error: invalid length {length:#x} for image size {len(plain):#x}")
     tag_word = struct.unpack("<I", tag)[0]
     calc_crc = compute_image_crc(plain, tag_word, length)
