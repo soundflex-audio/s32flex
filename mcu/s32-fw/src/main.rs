@@ -16,9 +16,10 @@ use s32_core::app::S32App;
 use s32_core::fpga::{FpgaPort, RegFpga, SpiBus};
 use s32_core::identity::DsproS32;
 use s32_core::regs::{
-    REG_ACTIVE_TOKEN, REG_ACT_CTRL, REG_CNT_BAD_A, REG_CNT_BAD_B, REG_CNT_CTRL_DROP,
+    REG_ACTIVE_TOKEN, REG_ACT_CTRL, REG_CAP_ID, REG_CNT_BAD_A, REG_CNT_BAD_B, REG_CNT_CTRL_DROP,
     REG_CNT_MISSES, REG_CNT_RX_ACC, REG_CNT_RX_REJ, REG_CNT_TX_LOST_A, REG_CNT_TX_LOST_B,
-    REG_CTRL, REG_ID, REG_RX_FILL, REG_SHADOW_TOKEN, REG_ST_NOW,
+    REG_CTRL, REG_ID, REG_RX_FILL, REG_SHADOW_TOKEN, REG_SMART_BCAST, REG_SMART_STAT, REG_ST_NOW,
+    REG_TRI_CTRL,
 };
 use soundflex_protocol::eth::Mac;
 
@@ -84,11 +85,20 @@ pub extern "C" fn s32_main() -> ! {
 
     loop {
         app.poll(&mut fpga, &mut b);
-        console_poll(app, &mut fpga, mac);
+        console_poll(app, &mut fpga, &mut b, mac);
     }
 }
 
-fn console_poll(app: &S32App, fpga: &mut RegFpga<spi::CompactSpi>, mac: Mac) {
+fn con_ip(ip: [u8; 4]) {
+    for (i, &b) in ip.iter().enumerate() {
+        if i > 0 {
+            board::con_putc(b'.');
+        }
+        board::con_dec(u32::from(b));
+    }
+}
+
+fn console_poll(app: &mut S32App, fpga: &mut RegFpga<spi::CompactSpi>, b: &mut board::S32Board, mac: Mac) {
     match board::con_getc() {
         Some(b's') => {
             let s = &app.stats;
@@ -237,6 +247,57 @@ fn console_poll(app: &S32App, fpga: &mut RegFpga<spi::CompactSpi>, mac: Mac) {
                 board::con_puts("\ncfg none");
             }
             board::con_puts("\n");
+        }
+        Some(b'w') => {
+            let cfg = app.config();
+            let cap = fpga.bus.read32(REG_CAP_ID);
+            let tri = fpga.bus.read32(REG_TRI_CTRL);
+            let sstat = fpga.bus.read32(REG_SMART_STAT);
+            let sbcast = fpga.bus.read32(REG_SMART_BCAST);
+            let (a67_tx, a67_rx, a67_drp) = fpga.read_aes67_counts();
+            board::con_puts("cap=");
+            board::con_hex(cap, 8);
+            board::con_puts(" pri=");
+            board::con_puts(cfg.primary_proto.as_str());
+            board::con_puts(" clk=");
+            board::con_puts(cfg.clock_mode.as_str());
+            board::con_puts(" pol=");
+            board::con_puts(cfg.port_policy.as_str());
+            board::con_puts(" role=");
+            board::con_puts(app.port_role().as_str());
+            board::con_puts("\nip=");
+            con_ip(app.net.ip());
+            board::con_puts(" mask=");
+            con_ip(app.net.mask());
+            board::con_puts(" gw=");
+            con_ip(app.net.gw());
+            board::con_puts(" ptp=");
+            board::con_puts(app.ptp.role().as_str());
+            board::con_puts(" a50dev=");
+            board::con_putc(cfg.aes50_device_char);
+            board::con_puts("\ntri=");
+            board::con_hex(tri, 8);
+            board::con_puts(" sstat=");
+            board::con_hex(sstat, 8);
+            board::con_puts(" sbcast=");
+            board::con_hex(sbcast, 8);
+            board::con_puts(" a67=");
+            board::con_dec(a67_tx);
+            board::con_putc(b'/');
+            board::con_dec(a67_rx);
+            board::con_putc(b'/');
+            board::con_dec(a67_drp);
+            board::con_puts(" saved=");
+            board::con_putc(if app.config_store.is_saved() { b'1' } else { b'0' });
+            board::con_puts("\n");
+        }
+        Some(b'F') => {
+            let ok = app.factory_reset_config(fpga, b);
+            board::con_puts(if ok {
+                "factory config reset OK\n"
+            } else {
+                "factory config reset FAILED\n"
+            });
         }
         Some(b'r') => board::system_reset(),
         _ => {}

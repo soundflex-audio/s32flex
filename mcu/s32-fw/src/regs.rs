@@ -36,6 +36,10 @@ pub const RCC_AHBENR: u32 = 0x4002_1014;
 pub const RCC_APB2ENR: u32 = 0x4002_1018;
 pub const RCC_APB1ENR: u32 = 0x4002_101C;
 pub const FLASH_ACR: u32 = 0x4002_2000;
+pub const FLASH_KEYR: u32 = 0x4002_2004;
+pub const FLASH_SR: u32 = 0x4002_200C;
+pub const FLASH_CR: u32 = 0x4002_2010;
+pub const FLASH_AR: u32 = 0x4002_2014;
 
 // ---- GPIO / AFIO ----
 pub const GPIOA: u32 = 0x4001_0800;
@@ -92,6 +96,9 @@ pub const NVIC_ICPR0: u32 = 0xE000_E280;
 pub const NVIC_IPR_BASE: u32 = 0xE000_E400;
 pub const SCB_AIRCR: u32 = 0xE000_ED0C;
 pub const SCB_SHPR3: u32 = 0xE000_ED20;
+pub const DCB_DEMCR: u32 = 0xE000_EDFC;
+pub const DWT_CTRL: u32 = 0xE000_1000;
+pub const DWT_CYCCNT: u32 = 0xE000_1004;
 
 /// 96-bit factory unique device identifier (RM0008 / GD32F30x).
 pub const UID_BASE: u32 = 0x1FFF_F7E8;

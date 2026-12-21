@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>S32flex Stagebox</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#0f1117;color:#e4e7ef;font:14px/1.45 system-ui,-apple-system,sans-serif;padding:14px;max-width:1080px;margin:auto}
+header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid #262b3a}
+h1{font-size:18px;font-weight:600;letter-spacing:.3px}
+.badges{display:flex;flex-wrap:wrap;gap:6px}
+.b{background:#1c2130;border:1px solid #2d3448;border-radius:5px;padding:3px 8px;font-size:12px}
+.ok{border-color:#22c55e;color:#4ade80}.warn{border-color:#f59e0b;color:#fbbf24}.err{border-color:#ef4444;color:#f87171}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:12px;margin-bottom:12px}
+.card{background:#171b26;border:1px solid #262b3a;border-radius:8px;padding:12px}
+.card h2{font-size:13px;text-transform:uppercase;color:#94a3b8;margin-bottom:10px;letter-spacing:.6px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+label{font-size:12px;color:#cbd5e1}
+select,input[type=text],input[type=number]{background:#0f1117;color:#e4e7ef;border:1px solid #334155;border-radius:5px;padding:5px 7px;font-size:12px;width:165px}
+button{background:#2563eb;color:#fff;border:0;border-radius:5px;padding:6px 12px;font-size:12px;font-weight:600;cursor:pointer}
+button:hover{background:#1d4ed8}button.sec{background:#334155}button.danger{background:#dc2626}button:disabled{opacity:.45;cursor:not-allowed}
+.chgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(122px,1fr));gap:8px}
+.ch{background:#10131c;border:1px solid #242938;border-radius:6px;padding:7px;font-size:11px}
+.ch .top{display:flex;justify-content:space-between;align-items:center;margin-bottom:4px}
+.ch input[type=range]{width:100%}
+.ph{padding:2px 6px;font-size:10px;border-radius:4px;background:#272d3f;color:#94a3b8}
+.ph.on{background:#dc2626;color:#fff}
+.msg{font-size:12px;color:#94a3b8;min-height:18px}
+</style>
+</head>
+<body>
+<header>
+  <h1>S32flex Tri-Protocol Stagebox</h1>
+  <div class="badges" id="badges"></div>
+</header>
+<div class="grid">
+  <section class="card">
+    <h2>Protocol and Port Policy</h2>
+    <div class="row"><label>Primary Protocol</label>
+      <select id="primary"><option value="sg">SoundGrid</option><option value="aes67">AES67</option><option value="aes50">AES50</option></select>
+    </div>
+    <div class="row"><label>Clock Mode</label>
+      <select id="clock"><option value="auto">External / Auto</option><option value="internal">Internal</option></select>
+    </div>
+    <div class="row"><label>Port Policy</label>
+      <select id="policy"><option value="auto">AutoSafe</option><option value="single_a">Single A</option><option value="single_b">Single B</option><option value="standby">Active-Standby</option><option value="lacp">LACP</option><option value="static_lag">Static LAG</option><option value="switch">Daisy-Chain Switch</option><option value="aes50_a">AES50 on A</option><option value="aes50_b">AES50 on B</option></select>
+    </div>
+    <div class="row"><label>AES50 Device ID</label>
+      <select id="a50dev"><option value="W">W</option><option value="X">X</option><option value="Y">Y</option><option value="Z">Z</option></select>
+    </div>
+    <div class="row"><label>AES50 Master Role</label>
+      <select id="a50m"><option value="0">Slave</option><option value="1">Master</option></select>
+    </div>
+  </section>
+  <section class="card">
+    <h2>Network and AES67 TX</h2>
+    <div class="row"><label>IP Mode</label>
+      <select id="ipm"><option value="0">DHCP / AutoIP</option><option value="1">Static</option></select>
+    </div>
+    <div class="row"><label>IPv4 Address</label><input id="ip" type="text" placeholder="192.168.1.32"></div>
+    <div class="row"><label>Subnet Mask</label><input id="mask" type="text" placeholder="255.255.255.0"></div>
+    <div class="row"><label>Gateway</label><input id="gw" type="text" placeholder="192.168.1.1"></div>
+    <div class="row"><label>AES67 TX Mask (0-15)</label><input id="txen" type="number" min="0" max="15"></div>
+    <div class="row"><label>AES67 TX Port Mask</label><input id="txpm" type="number" min="0" max="15"></div>
+    <div class="row"><label>AES67 Base Mcast</label><input id="txmc" type="text" placeholder="239.69.32.1"></div>
+  </section>
+</div>
+<div class="card" style="margin-bottom:12px">
+  <div class="row" style="margin-bottom:0">
+    <div class="msg" id="msg">Ready</div>
+    <div style="display:flex;gap:8px">
+      <button onclick="applyCfg()">Apply and Save</button>
+      <button class="sec" onclick="poll(true)">Refresh</button>
+      <button class="danger" onclick="reboot()">Reboot</button>
+    </div>
+  </div>
+</div>
+<section class="card">
+  <h2>Preamps (Ch 1-32) <span id="pro" style="font-weight:400;color:#fbbf24"></span></h2>
+  <div class="chgrid" id="chs"></div>
+</section>
+<script>
+let S=null,loaded=false;
+const $=id=>document.getElementById(id);
+function badge(t,c){return '<span class="b '+(c||'')+'">'+t+'</span>'}
+function renderPreamps(st){
+  const rw=!!st.preamp_rw;
+  $('pro').textContent=rw?'(Editable: AES67 Primary)':'(Read-Only: Controlled by Primary)';
+  const el=$('chs');
+  if(!el.children.length){
+    let h='';
+    for(let i=0;i<32;i++){
+      h+='<div class="ch"><div class="top"><b>Ch '+(i+1)+'</b><span id="gv'+i+'">0 dB</span><button class="ph" id="ph'+i+'" onclick="setPh('+i+')">48V</button></div><input id="sl'+i+'" type="range" min="-4" max="60" onchange="setGain('+i+',this.value)"></div>';
+    }
+    el.innerHTML=h;
+  }
+  for(let i=0;i<32;i++){
+    const g=st.gains[i],p=(st.phantom>>>i)&1;
+    $('gv'+i).textContent=g+' dB';
+    const sl=$('sl'+i);if(document.activeElement!==sl)sl.value=g;sl.disabled=!rw;
+    const pb=$('ph'+i);pb.className='ph'+(p?' on':'');pb.disabled=!rw;
+  }
+}
+async function poll(force){
+  try{
+    const r=await fetch('/api/state');if(!r.ok)return;
+    const st=await r.json();S=st;
+    $('badges').innerHTML=
+      badge('Primary: '+st.primary,'ok')+
+      badge('Role: '+st.role)+
+      badge('Links: A='+(st.links[0]?'UP':'DN')+' B='+(st.links[1]?'UP':'DN'))+
+      badge('IP: '+st.ip)+
+      badge('Mute: '+st.mute,st.mute==='run'?'ok':'warn')+
+      badge('PLL: '+(st.pll?'LOCK':'UNLK'),st.pll?'ok':'err')+
+      badge('PTP: '+st.ptp)+
+      badge('Cfg: '+(st.saved?'Saved':'Applied'),st.saved?'ok':'warn');
+    if(!loaded||force){
+      loaded=true;
+      $('primary').value=st.primary;$('clock').value=st.clock;$('policy').value=st.policy;
+      $('a50dev').value=st.a50dev;$('a50m').value=st.a50m?'1':'0';
+      $('ipm').value=st.ip_mode;$('ip').value=st.ip;$('mask').value=st.mask;$('gw').value=st.gw;
+      $('txen').value=st.tx_en;$('txpm').value=st.tx_pm;$('txmc').value=st.tx_mc;
+    }
+    renderPreamps(st);
+  }catch(e){}
+}
+async function applyCfg(){
+  const body={primary:$('primary').value,clock:$('clock').value,policy:$('policy').value,a50dev:$('a50dev').value,a50m:+$('a50m').value,ip_mode:+$('ipm').value,ip:$('ip').value,mask:$('mask').value,gw:$('gw').value,tx_en:+$('txen').value,tx_pm:+$('txpm').value,tx_mc:$('txmc').value};
+  $('msg').textContent='Applying...';
+  const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const j=await r.json();
+  $('msg').textContent=r.ok?('Applied='+(j.applied?'yes':'no')+' Saved='+(j.saved?'yes':'no')+(j.deferred?' (deferred)':'')):('Error: '+(j.error||r.status));
+  poll(false);
+}
+async function setGain(ch,v){
+  const r=await fetch('/api/preamp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ch,gain:+v})});
+  if(!r.ok)$('msg').textContent='Preamp write rejected ('+r.status+')';else poll(false);
+}
+async function setPh(ch){
+  if(!S)return;const on=((S.phantom>>>ch)&1)===0;
+  const r=await fetch('/api/preamp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ch,phantom:on})});
+  if(!r.ok)$('msg').textContent='Phantom write rejected ('+r.status+')';else poll(false);
+}
+async function reboot(){
+  if(!confirm('Reboot S32flex now?'))return;
+  await fetch('/api/reboot',{method:'POST'});
+  $('msg').textContent='Rebooting...';
+}
+poll(true);setInterval(()=>poll(false),2000);
+</script>
+</body>
+</html>

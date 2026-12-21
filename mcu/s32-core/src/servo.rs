@@ -210,6 +210,30 @@ impl ClockServo {
         let e = self.win_min;
         self.win_min = i64::MAX;
         self.win_count = 0;
+        self.apply_pi_step(e, g);
+        BeaconOutcome::Step(self.step())
+    }
+
+    /// Drive the single NCO servo directly from a phase error in 49.152 MHz ticks.
+    ///
+    /// Positive `err_ticks` means the local clock is ahead/fast relative to the master
+    /// reference, matching the sign convention of `on_master_beacon`.
+    pub fn on_phase_error_ticks(&mut self, err_ticks: i64) -> Option<u32> {
+        match self.mode {
+            ServoMode::Internal => return None,
+            ServoMode::Holdover => self.mode = ServoMode::Acquire,
+            ServoMode::Acquire | ServoMode::Track => {}
+        }
+        if err_ticks.abs() > MAX_PHASE_TICKS {
+            self.outliers = self.outliers.wrapping_add(1);
+            return None;
+        }
+        let g = if self.mode == ServoMode::Track { GAINS_TRACK } else { GAINS_ACQUIRE };
+        self.apply_pi_step(err_ticks, g);
+        Some(self.step())
+    }
+
+    fn apply_pi_step(&mut self, e: i64, g: Gains) {
         self.last_err = e;
 
         let integ = self.freq_q16 - e * g.ki_q16;
@@ -245,7 +269,6 @@ impl ClockServo {
             }
             _ => {}
         }
-        BeaconOutcome::Step(self.step())
     }
 }
 

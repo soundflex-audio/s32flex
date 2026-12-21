@@ -1,5 +1,5 @@
 // 49.152 MHz audio domain time base: 64-bit free-running PLL_OUT counter,
-// coherent 64-bit Gray CDC to 50 MHz net domain, and exact ST_LOAD phase jam.
+// coherent 64-bit Gray CDC to 50 MHz net domain, monotonic phys_sample, and exact ST_LOAD phase jam.
 module media_time(
  input aud,
  input net,
@@ -8,22 +8,27 @@ module media_time(
  input [31:0] load_val,
  output reg [9:0] phase,
  output reg [31:0] aud_st,
+ output [31:0] phys_sample,
  output reg [31:0] now,
+ output reg [31:0] phys_now,
  output reg tick,
  output reg beat,
+ output reg st_jam,
  output reg [63:0] gray64
 );
  initial begin
-  phase = 0; aud_st = 0; now = 0; tick = 0; beat = 0; gray64 = 0;
+  phase = 0; aud_st = 0; now = 0; phys_now = 0; tick = 0; beat = 0; st_jam = 0; gray64 = 0;
  end
 
  reg [63:0] cycles = 0, code = 0;
  reg [12:0] div = 0;
- reg event_bit = 0, is_beat = 0;
+ reg event_bit = 0, is_beat = 0, jam_tgl = 0;
  (* async_reg="true" *) reg [2:0] load_sync = 0;
  reg load_pending = 0;
  reg [63:0] load_tick_a = 0;
  reg [31:0] load_val_a = 0;
+
+ assign phys_sample = cycles[41:10];
 
  wire [31:0] elapsed_samples =
   cycles[41:10] - load_tick_a[41:10] - ((cycles[9:0] < load_tick_a[9:0]) ? 32'd1 : 32'd0);
@@ -43,6 +48,7 @@ module media_time(
    if (load_pending) begin
     aud_st       <= load_val_a + elapsed_samples + 32'd1;
     load_pending <= 1'b0;
+    jam_tgl      <= ~jam_tgl;
    end else begin
     aud_st <= aud_st + 32'd1;
    end
@@ -54,16 +60,23 @@ module media_time(
 
  (* async_reg="true" *) reg [2:0] sync = 0;
  (* async_reg="true" *) reg [63:0] meta = 0;
+ reg jam_seen = 0;
  always @(posedge net) begin
   meta   <= code;
   gray64 <= meta;
   sync   <= {sync[1:0], event_bit};
   tick   <= 1'b0;
   beat   <= 1'b0;
+  st_jam <= 1'b0;
   if (sync[2] != sync[1]) begin
-   now  <= aud_st;
-   tick <= 1'b1;
-   beat <= is_beat;
+   now      <= aud_st;
+   phys_now <= cycles[41:10];
+   tick     <= 1'b1;
+   beat     <= is_beat;
+   if (jam_seen != jam_tgl) begin
+    jam_seen <= jam_tgl;
+    st_jam   <= 1'b1;
+   end
   end
  end
 endmodule
@@ -83,6 +96,75 @@ module nco(
   acc <= acc + step;
  end
  assign refout = acc[31];
+endmodule
+
+// Glitch-free 100 MHz oversampled reference mux between NCO and AES50 3.072 MHz sync.
+// Falls back cleanly to NCO even if AES50 reference stalls high or low.
+module pll_ref_mux(
+ input sys,
+ input nco_ref,
+ input a50_ref,
+ input sel_a50,
+ output reg pll_in,
+ output reg active_a50
+);
+ initial begin pll_in = 0; active_a50 = 0; end
+ (* async_reg="true" *) reg [1:0] a50_s = 0;
+ reg [1:0] sel_s = 0;
+ reg [1:0] state = 2'd0;
+ reg [4:0] hold_cnt = 0;
+ wire a50_clk = a50_s[1];
+
+ always @(posedge sys) begin
+  a50_s <= {a50_s[0], a50_ref};
+  sel_s <= {sel_s[0], sel_a50};
+  case (state)
+   2'd0: begin // NCO active
+    pll_in     <= nco_ref;
+    active_a50 <= 1'b0;
+    if (sel_s[1] && !nco_ref) begin
+     state    <= 2'd1;
+     hold_cnt <= 5'd8;
+    end
+   end
+   2'd1: begin // Blank low before switching to AES50
+    pll_in     <= 1'b0;
+    active_a50 <= 1'b0;
+    if (!sel_s[1]) begin
+     state    <= 2'd3;
+     hold_cnt <= 5'd8;
+    end else if (hold_cnt != 5'd0) begin
+     hold_cnt <= hold_cnt - 5'd1;
+    end else if (!a50_clk) begin
+     state    <= 2'd2;
+     hold_cnt <= 5'd0;
+    end
+   end
+   2'd2: begin // AES50 active
+    pll_in     <= a50_clk;
+    active_a50 <= 1'b1;
+    if (!sel_s[1]) begin
+     if (!a50_clk || hold_cnt == 5'd20) begin
+      state    <= 2'd3;
+      hold_cnt <= 5'd8;
+     end else begin
+      hold_cnt <= hold_cnt + 5'd1;
+     end
+    end else begin
+     hold_cnt <= 5'd0;
+    end
+   end
+   default: begin // Blank low before switching back to NCO
+    pll_in     <= 1'b0;
+    active_a50 <= 1'b0;
+    if (hold_cnt != 5'd0) begin
+     hold_cnt <= hold_cnt - 5'd1;
+    end else if (!nco_ref) begin
+     state <= 2'd0;
+    end
+   end
+  endcase
+ end
 endmodule
 
 // CS2000-CP SPI initializer (50 MHz / 64, MSB first, 12.20 ratio = 16.0 for 3.072 MHz -> 49.152 MHz).

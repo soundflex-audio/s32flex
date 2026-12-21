@@ -87,10 +87,7 @@ module top(
  assign phy_mdio      = (phy_run && phy_ctrl[2]) ? phy_ctrl[1] : 1'bz;
  always @(posedge clk) mdio_sync <= {mdio_sync[0], phy_mdio};
 
- // Unused auxiliary ports held off / high-Z.
- assign {aes50a_clk1_rx_nen_out, aes50a_clk2_rx_nen_out, aes50b_clk1_rx_nen_out, aes50b_clk2_rx_nen_out} = 4'hf;
- assign {aes50a_clk1_tx_en_out, aes50a_clk1_tx_out, aes50a_clk2_tx_en_out, aes50a_clk2_tx_out,
-         aes50b_clk1_tx_en_out, aes50b_clk1_tx_out, aes50b_clk2_tx_en_out, aes50b_clk2_tx_out} = 8'd0;
+ // Unused auxiliary outputs held low.
  assign {P16_A_TXP, P16_A_TXM, P16_B_TXP, P16_B_TXM, ADAT2_TX} = 5'd0;
 
  // Dual RMII pads pinned to ECP5 SIOLOGIC
@@ -104,28 +101,19 @@ module top(
   tb, {aes50b_rmii_tx_en_out, aes50b_rmii_txd_1_out, aes50b_rmii_txd_0_out},
   aes50b_rmii_clk_out);
 
- // Audio-domain 64-bit time base + ST_LOAD
+ // Audio-domain 64-bit time base + ST_LOAD + monotonic phys_sample
  reg load_req = 0;
  reg [63:0] load_tick = 0;
  reg [31:0] load_val = 0;
  wire [9:0]  phase;
- wire [31:0] local_st, now;
- wire        tick, beat;
+ wire [31:0] local_st, phys_sample, now, phys_now;
+ wire        tick, beat, st_jam;
  wire [63:0] gray64;
 
- media_time media(PLL_OUT, clk, load_req, load_tick, load_val, phase, local_st, now, tick, beat, gray64);
-
- // 6-stage pipelined Gray64 -> binary64 decoder for MCU REG_TICK_LO / REG_TICK_HI reads
- reg [63:0] g_s0 = 0, g_s1 = 0, g_s2 = 0, g_s3 = 0, g_s4 = 0, cur_tick = 0;
- reg [31:0] tick_lo_latch = 0, tick_hi_latch = 0;
- always @(posedge clk) begin
-  g_s0     <= gray64 ^ (gray64 >> 1);
-  g_s1     <= g_s0   ^ (g_s0   >> 2);
-  g_s2     <= g_s1   ^ (g_s1   >> 4);
-  g_s3     <= g_s2   ^ (g_s2   >> 8);
-  g_s4     <= g_s3   ^ (g_s3   >> 16);
-  cur_tick <= g_s4   ^ (g_s4   >> 32);
- end
+ media_time media(
+  PLL_OUT, clk, load_req, load_tick, load_val,
+  phase, local_st, phys_sample, now, phys_now, tick, beat, st_jam, gray64
+ );
 
  // TDM8 converter clocks (MCLK = BCLK = 12.288 MHz, FSYNC = 48 kHz 1 BCLK before ch0 MSB)
  assign AD_BCLK = phase[1];
@@ -148,132 +136,522 @@ module top(
  spi_port bus(sys, clk, SPI_nCS, SPI_CLK, SPI_MOSI, SPI_MISO,
   rd_addr, rd, wr, wr_addr, wd, tick_latch);
 
- // Control registers
+ // Shared 6-cycle Gray64 -> binary64 decoder serving BOTH REG_TICK_LO/HI and egress SFD REG_TX_TS_LO/HI
+ reg [63:0] gdec_reg = 0, tick_hold = 0, tx_ts_hold = 0, tick_bin = 0, tx_ts_bin = 0;
+ reg [2:0]  gdec_step = 0;
+ reg        gdec_is_tx = 0, tick_pend = 0, tx_ts_pend = 0;
+ reg        tx_ts_valid = 0, tx_ts_port = 0;
+ wire [31:0] tick_lo_latch = tick_bin[31:0];
+ wire [31:0] tick_hi_latch = tick_bin[63:32];
+ wire [31:0] tx_ts_lo      = tx_ts_bin[31:0];
+ wire [31:0] tx_ts_hi      = tx_ts_bin[63:32];
+
+ // Legacy & tri-protocol control registers
  reg [7:0]  ctrl = 8'h50; // default: Port A TX/RX enabled, beacon off, codec reset held
  reg [47:0] mac = 0;
  reg [31:0] step = NCO_STEP_NOMINAL;
  reg [31:0] trans_state = 0, trans_value = 0;
  reg [31:0] shadow_token = 0, active_token = 0;
  reg [31:0] act_st = 0;
- reg        act_armed = 0, act_now = 0, active_bank = 0, swap_pulse = 0;
+ reg        act_armed = 0, act_now = 0, act_apply_a67 = 0, active_bank = 0, swap_pulse = 0;
  reg [15:0] swap_count = 0;
- reg        nreq = 0, greq = 0, sreq = 0;
+ reg        nreq = 0, greq = 0, gain_staged = 0, sreq = 0;
  reg [4:0]  gain_index = 0;
  reg [23:0] goal = 24'd1048576, delta = 0, shadow_gain = 24'd1048576;
+ reg        arm_b0_req = 0, arm_b1_req = 0;
+ reg [15:0] exec_t0 = 0, exec_t1 = 0;
 
- nco osc(sys, nreq, step, PLL_IN);
+ // REG_TRI_CTRL (0x0040, reset 0 preserves legacy SoundGrid behavior)
+ reg [1:0]  primary_proto = 2'd0;
+ reg        aes50_en = 0, aes67_tx_en = 0, switch_fwd_en = 0, clk_src_aes50 = 0;
+ reg [1:0]  aes50_sys_mode = 2'd0;
+ reg        ip_ctrl_rx_en = 0, aes50_clk_rx_en = 0, aes50_port = 0;
+ reg        dig_mute = 0, pll_aux_inv = 0;
+ reg        a50a_probe_clk_en = 0, a50b_probe_clk_en = 0, a50_probe_pair = 0;
+ reg        sg_rx_mask_a = 0, sg_rx_mask_b = 0;
 
- // Double-buffered RX classifier & 8-slot control FIFO
- wire write_play;
- wire [31:0] play_at, incoming;
- wire [4:0]  dest;
+ // AES67 TX config registers
+ reg [7:0]  aes67_tx_sh = 0;
+ reg [31:0] aes67_src_ip = 0, aes67_tx_mcast = 0, aes67_tx_ptp_off = 0, aes67_rx_pt = 0;
+ reg [7:0]  aes67_tx_rtp_pt = 8'd98;
+ reg [15:0] aes67_tx_udp_dport = 16'd5004;
+
+ // PLL lock polarity + sticky unlock
+ (* async_reg="true" *) reg [1:0] aux = 0;
+ wire pll_lock_n = aux[1] ^ pll_aux_inv;
+ wire pll_locked = !pll_lock_n;
+ reg  pll_unlock_sticky = 0;
+
+ // NCO + glitch-free AES50 PLL_IN reference mux
+ wire nco_ref, sel_a50_clk, a50_clk_to_pll, clk_active_aes50_sys;
+ nco osc(sys, nreq, step, nco_ref);
+ pll_ref_mux refmux(sys, nco_ref, a50_clk_to_pll, sel_a50_clk, PLL_IN, clk_active_aes50_sys);
+ reg clk_active_aes50 = 0;
+ always @(posedge clk) clk_active_aes50 <= clk_active_aes50_sys;
+
+ // SMART_CLR one-cycle pulses
+ wire smart_clr_wr = wr && (wr_addr == REG_SMART_CLR);
+ wire clr_flap       = smart_clr_wr && wd[0];
+ wire clr_dup_bcast  = smart_clr_wr && wd[1];
+ wire clr_a50_cnt    = smart_clr_wr && wd[2];
+ wire clr_tx_ts      = smart_clr_wr && wd[3];
+ wire clr_aux_rx     = smart_clr_wr && wd[4];
+ wire clr_tx_aborted = smart_clr_wr && wd[5];
+ wire clr_bcast_tbl  = smart_clr_wr && wd[6];
+ wire clr_probe_echo = smart_clr_wr && wd[7];
+ wire clr_eth_seen_a = smart_clr_wr && wd[8];
+ wire clr_eth_seen_b = smart_clr_wr && wd[9];
+ wire clr_a50_cand   = smart_clr_wr && wd[10];
+ wire clr_pll_unlock = smart_clr_wr && wd[11];
+
+ // Forward wires for AES50 wrapper & switch
+ wire aes50_active, aes50_port_active, cutover_busy;
+ wire port_a_block, port_b_block, flush_a, flush_b;
+ wire [2:0] a50_rmii_tx;
+ wire a50_play_we;
+ wire [10:0] a50_play_st;
+ wire [4:0]  a50_play_ch;
+ wire [23:0] a50_play_pcm;
+ wire a50a_clk_48k, a50b_clk_48k, a50a_clk1_48k, a50a_clk2_48k, a50b_clk1_48k, a50b_clk2_48k;
+ wire a50_rx_ok, a50_aes_ok, a50_tx_started, a50_rx_assm_sticky, a50_fresh_ok;
+ wire [7:0] a50_fmt, a50_user_rx, aux_rx_byte, aux_rx_cnt_sat;
+ wire [31:0] a50_fec_cnt, a50_err_cnt;
+ wire aux_tx_busy, aux_rx_avail, aux_rx_ovf, aux_rx_gap_sticky;
+
+ wire porta_aes50_owned = (aes50_en && !aes50_port) || (aes50_active && !aes50_port_active);
+ wire portb_aes50_owned = (aes50_en &&  aes50_port) || (aes50_active &&  aes50_port_active);
+ wire port_a_eth_rx_en  = ctrl[6] && !(aes50_active && !aes50_port_active);
+ wire port_b_eth_rx_en  = ctrl[7] && !(aes50_active &&  aes50_port_active);
+ wire port_a_eth_tx_ok  = ctrl[4] && !porta_aes50_owned && !port_a_block;
+ wire port_b_eth_tx_ok  = ctrl[5] && !portb_aes50_owned && !port_b_block;
+
+ // Shared 256 x 32 x 36-bit playback ring (16 DP16KD) + 8192-cycle hardware clear sweep
+ reg ring_clearing = 0;
+ reg [12:0] clr_idx = 0;
+ wire ring_clear_trig = (wr && (wr_addr == REG_TRI_CTRL) && wd[12]) || st_jam;
+
+ // Dual-port RX classifier & 8 KiB control byte ring
+ wire rx_write_play;
+ wire [10:0] rx_play_at;
+ wire [31:0] rx_incoming;
+ wire [4:0]  rx_dest;
  wire        fill_valid;
  wire [15:0] fill_err, rx_ctrl_status;
  wire [31:0] rx_ts_lo, rx_ts_hi;
  wire [31:0] bad_a, bad_b, drop_a, drop_b, rejected, accepted, ctrl_drops;
+ wire [31:0] aes67_rx_pkts, aes67_rx_drop;
  wire [7:0]  ctrl_rx_byte;
+ wire dup_bcast_alert, probe_echo_lock, eth_seen_a, eth_seen_b, a50_cand_a, a50_cand_b, rx_bank_busy;
+ wire [7:0] bcast_uniq_a, bcast_uniq_b;
+ wire ing_ok_a, ing_ok_b, ing_is_a50_a, ing_is_a50_b;
+ wire [47:0] ing_src_a, ing_src_b;
+ wire sw_sof_a, sw_we_a, sw_eof_ok_a, sw_eof_bad_a, sw_l2_blk_a, sw_storm_a;
+ wire sw_sof_b, sw_we_b, sw_eof_ok_b, sw_eof_bad_b, sw_l2_blk_b, sw_storm_b;
+ wire [7:0] sw_byte_a, sw_byte_b;
 
- wire rx_cfg_wr = wr && (wr_addr[14:7] == 8'h03); // 0x0180..0x01FF
+ wire rx_cfg_wr    = wr && (wr_addr[14:7] == 8'h03); // 0x0180..0x01FF
+ wire a67_wr_hit   = (wr_addr[14:4] == 11'h005 && wr_addr[3]) || (wr_addr[14:2] == 13'h0018);
+ wire a67_rd_hit   = (rd_addr[14:4] == 11'h005 && rd_addr[3]) || (rd_addr[14:2] == 13'h0018);
+ wire a67_rx_wr    = wr && a67_wr_hit;
+ wire [3:0] a67_rx_waddr = wr_addr[3:0] - 4'd8; // 0x58..0x5F -> 0..7, 0x60..0x63 -> 8..11
+ wire [3:0] a67_rx_raddr = rd_addr[3:0] - 4'd8;
+ wire [31:0] a67_rx_rdata;
+
  receiver rx(
-  clk, ctrl[6], ctrl[7], ra, rb, gray64, now, active_token, active_bank, swap_pulse, mac,
+  clk, port_a_eth_rx_en, port_b_eth_rx_en, flush_a, flush_b, ra, rb, gray64, now,
+  active_token, active_bank, swap_pulse, mac,
+  primary_proto, ip_ctrl_rx_en, sg_rx_mask_a, sg_rx_mask_b, ring_clearing,
+  clr_dup_bcast, clr_bcast_tbl, clr_probe_echo, clr_eth_seen_a, clr_eth_seen_b, clr_a50_cand,
   rx_cfg_wr, wr_addr[6:0], wd,
-  write_play, play_at, dest, incoming,
+  aes67_rx_pt, a67_rx_wr, a67_rx_waddr, wd, a67_rx_raddr, a67_rx_rdata,
+  rx_write_play, rx_play_at, rx_dest, rx_incoming,
   fill_valid, fill_err,
-  bad_a, bad_b, drop_a, drop_b, rejected, accepted,
+  bad_a, bad_b, drop_a, drop_b, rejected, accepted, aes67_rx_pkts, aes67_rx_drop,
   wr && (wr_addr == REG_RX_CTRL), rd_addr[10:0], ctrl_rx_byte,
-  rx_ctrl_status, rx_ts_lo, rx_ts_hi, ctrl_drops
+  rx_ctrl_status, rx_ts_lo, rx_ts_hi, ctrl_drops,
+  dup_bcast_alert, probe_echo_lock, eth_seen_a, eth_seen_b, a50_cand_a, a50_cand_b,
+  bcast_uniq_a, bcast_uniq_b, rx_bank_busy,
+  ing_ok_a, ing_ok_b, ing_src_a, ing_src_b, ing_is_a50_a, ing_is_a50_b,
+  sw_sof_a, sw_we_a, sw_byte_a, sw_eof_ok_a, sw_eof_bad_a, sw_l2_blk_a, sw_storm_a,
+  sw_sof_b, sw_we_b, sw_byte_b, sw_eof_ok_b, sw_eof_bad_b, sw_l2_blk_b, sw_storm_b
  );
 
- // 128 x 32 playback ring (valid + 3-bit generation + binary32 float)
- reg [35:0] ring[0:4095];
+ // Shared playback ring write mux (Priority: clear sweep > active primary audio > row retire)
+ wire write_play       = !ring_clearing && ((primary_proto == 2'd2) ? a50_play_we : rx_write_play);
+ wire [10:0] play_at   = (primary_proto == 2'd2) ? a50_play_st : rx_play_at;
+ wire [4:0]  dest      = (primary_proto == 2'd2) ? a50_play_ch : rx_dest;
+ wire [31:0] incoming  = (primary_proto == 2'd2) ? {8'd0, a50_play_pcm} : rx_incoming;
+
+ reg [35:0] ring[0:8191];
  reg [35:0] played = 0;
  integer ri;
- initial for (ri = 0; ri < 2048; ri = ri + 1) begin ring[ri] = 0; ring[ri + 2048] = 0; end
- reg [5:0] retire = 6'd32;
- reg [6:0] row = 0;
- wire [4:0] ch;
- wire [11:0] wa = write_play ? {play_at[6:0], dest} : {row, retire[4:0]};
- always @(posedge clk) begin
-  if (tick) begin row <= now[6:0] - 7'd1; retire <= 0; end
-  else if (!write_play && !retire[5]) retire <= retire + 6'd1;
-  if (write_play || !retire[5])
-   ring[wa] <= write_play ? {1'b1, play_at[9:7], incoming} : 36'd0;
+ initial for (ri = 0; ri < 2048; ri = ri + 1) begin
+  ring[ri] = 0; ring[ri + 2048] = 0; ring[ri + 4096] = 0; ring[ri + 6144] = 0;
  end
- always @(posedge PLL_OUT) played <= ring[{local_st[6:0], ch}];
- wire play_valid = played[35] && (played[34:32] == local_st[9:7]);
+ reg [5:0] retire = 6'd32;
+ reg [7:0] row = 0;
+ wire [4:0] ch;
+ wire [12:0] wa = ring_clearing ? clr_idx
+                : (write_play ? {play_at[7:0], dest} : {row, retire[4:0]});
+
+ always @(posedge clk) begin
+  if (ring_clear_trig) begin
+   ring_clearing <= 1'b1;
+   clr_idx       <= 13'd0;
+  end else if (ring_clearing) begin
+   if (clr_idx == 13'd8191) ring_clearing <= 1'b0;
+   else clr_idx <= clr_idx + 13'd1;
+  end
+
+  if (tick) begin row <= now[7:0] - 8'd1; retire <= 0; end
+  else if (!ring_clearing && !write_play && !retire[5]) retire <= retire + 6'd1;
+
+  if (ring_clearing || write_play || !retire[5])
+   ring[wa] <= (!ring_clearing && write_play) ? {1'b1, play_at[10:8], incoming} : 36'd0;
+ end
+
+ (* async_reg="true" *) reg [1:0] clr_aud_sync = 0;
+ always @(posedge PLL_OUT) begin
+  clr_aud_sync <= {clr_aud_sync[0], ring_clearing};
+  played       <= ring[{local_st[7:0], ch}];
+ end
+ wire play_valid = !clr_aud_sync[1] && played[35] && (played[34:32] == local_st[10:8]);
 
  // Audio engine and back-panel digital outputs (DAC 0..15, ADAT1 16..23, AES3 A/B 24..27).
- wire [23:0] meter, rendered;
+ wire [23:0] meter, rendered, tx_pcm24;
  wire        snap_ack, tx_we, out_we;
+ wire        arm_b0_ack, arm_b1_ack, pend_b0_aud, pend_b1_aud;
  wire [31:0] fp, misses;
- (* async_reg="true" *) reg [1:0] enable = 0, ack = 0, aux = 0;
+ (* async_reg="true" *) reg [1:0] enable = 0, ack = 0;
+ (* async_reg="true" *) reg [1:0] ab0_ack_s = 0, ab1_ack_s = 0, pb0_s = 0, pb1_s = 0;
  reg codecs = 0;
  always @(posedge clk) codecs <= ctrl[3] && done;
  always @(posedge PLL_OUT) enable <= {enable[0], codecs};
  assign AD_nRESET = enable[1];
  assign DA_nRESET = enable[1];
 
+ wire pending_b0_stat = (arm_b0_req != ab0_ack_s[1]) || pb0_s[1];
+ wire pending_b1_stat = (arm_b1_req != ab1_ack_s[1]) || pb1_s[1];
+
  engine audio(
-  PLL_OUT, clk, phase, {AD_DATA3, AD_DATA2, AD_DATA1, AD_DATA0}, local_st, enable[1],
+  PLL_OUT, clk, phase, {AD_DATA3, AD_DATA2, AD_DATA1, AD_DATA0}, phys_sample, enable[1],
+  (primary_proto != 2'd0), dig_mute,
   played[31:0], play_valid && enable[1],
-  greq, gain_index, goal, delta, sreq, rd_addr[6:0], meter, snap_ack,
-  ch, fp, tx_we, out_we, rendered, misses
+  greq, gain_staged, gain_index, goal, delta,
+  arm_b0_req, exec_t0, arm_b1_req, exec_t1,
+  arm_b0_ack, arm_b1_ack, pend_b0_aud, pend_b1_aud,
+  sreq, rd_addr[6:0], meter, snap_ack,
+  ch, fp, tx_pcm24, tx_we, out_we, rendered, misses
  );
 
  outputs back(
-  PLL_OUT, phase, local_st[0], out_we, ch, rendered,
+  PLL_OUT, phase, phys_sample[0], out_we, ch, rendered,
   {DA_DATA1, DA_DATA0}, ADAT1_TX, AES3_A_TXP, AES3_B_TXP
  );
  assign AES3_A_TXM = ~AES3_A_TXP;
  assign AES3_B_TXM = ~AES3_B_TXP;
 
- // Shared control TX buffer + SFD sample_time patch metadata
+ // Unified 64 x 32 x 32-bit float32 input history buffer (4 DP16KD) + fixed 4-slot TDM reader + shared to_pcm.
+ // Clients: slot 0=porta (SG), slot 1=portb (SG), slot 2=a67tx (PCM24), slot 3=aes50 (PCM24).
+ reg [31:0] hist_ram[0:2047];
+ always @(posedge PLL_OUT) if (tx_we) hist_ram[{phys_sample[5:0], ch}] <= fp;
+
+ wire [10:0] hist_addr_a, hist_addr_b, hist_addr_a67, hist_addr_a50;
+ reg  [1:0]  tdm_slot = 0, tdm_slot_d = 0;
+ reg  [31:0] hist_q = 0;
+ wire [10:0] hist_raddr = (tdm_slot == 2'd0) ? hist_addr_a
+                        : (tdm_slot == 2'd1) ? hist_addr_b
+                        : (tdm_slot == 2'd2) ? hist_addr_a67
+                        :                      hist_addr_a50;
+ always @(posedge clk) begin
+  tdm_slot   <= tdm_slot + 2'd1;
+  tdm_slot_d <= tdm_slot;
+  hist_q     <= hist_ram[hist_raddr];
+ end
+ wire [23:0] hist_pcm_q;
+ to_pcm hist_conv(hist_q, hist_pcm_q);
+
+ // 2-port hardware bridge + unified 3-breaker hardware kill (reuses rx.sv ingress byte stream)
+ wire sw_flap_alert, sw_idle;
+ wire [31:0] sw_bcast_drops;
+ wire eff_switch_fwd_en = switch_fwd_en && !aes50_en && !aes50_active &&
+                          !sw_flap_alert && !dup_bcast_alert && !probe_echo_lock;
+ wire sw_ab_req, sw_ab_active, sw_ba_req, sw_ba_active;
+ wire [2:0] sw_ab_tx, sw_ba_tx;
+ wire sw_ab_grant, sw_ba_grant;
+
+ switch_bridge sw(
+  clk, eff_switch_fwd_en, flush_a, flush_b, mac,
+  sw_sof_a, sw_we_a, sw_byte_a, sw_eof_ok_a, sw_eof_bad_a, sw_l2_blk_a, sw_storm_a,
+  sw_sof_b, sw_we_b, sw_byte_b, sw_eof_ok_b, sw_eof_bad_b, sw_l2_blk_b, sw_storm_b,
+  ing_ok_a, ing_ok_b, ing_src_a, ing_src_b, ing_is_a50_a, ing_is_a50_b,
+  clr_flap,
+  sw_ab_req, sw_ab_grant, sw_ab_active, sw_ab_tx,
+  sw_ba_req, sw_ba_grant, sw_ba_active, sw_ba_tx,
+  sw_bcast_drops, sw_flap_alert, sw_idle
+ );
+
+ // AES67 TX engine (4 x 8ch 1 ms L24, staggered, reads shared hist_ram via TDM slot 2)
+ wire a67_req_a, a67_req_b, a67_act_a, a67_act_b;
+ wire a67_grant_a, a67_grant_b;
+ wire [2:0] a67_tx_a, a67_tx_b;
+ wire [3:0] a67_act_en, a67_act_port;
+ wire [31:0] aes67_tx_pkts;
+
+ aes67_tx a67tx(
+  clk, aes67_tx_en, tick, phys_now, mac,
+  port_a_eth_tx_ok, port_b_eth_tx_ok,
+  swap_pulse, act_apply_a67, aes67_tx_sh[3:0], aes67_tx_sh[7:4],
+  wr && (wr_addr == REG_AES67_TX_CFG), wd[3:0], wd[7:4],
+  aes67_tx_rtp_pt, aes67_tx_udp_dport, aes67_src_ip, aes67_tx_mcast, aes67_tx_ptp_off,
+  hist_addr_a67, (tdm_slot_d == 2'd2), hist_pcm_q,
+  a67_grant_a, a67_grant_b,
+  a67_req_a, a67_req_b, a67_act_a, a67_act_b, a67_tx_a, a67_tx_b,
+  a67_act_en, a67_act_port, aes67_tx_pkts
+ );
+
+ // Shared control TX buffer + busy-safe REG_TX_CTRL + egress SFD timestamping
  reg [7:0]  ctrl_ram[0:2047];
  reg [7:0]  cb = 0;
- reg        sending = 0, tx_link = 0, tx_patch_en = 0;
+ reg        sending = 0, tx_started = 0, tx_aborted = 0;
+ reg        tx_link = 0, tx_patch_en = 0, tx_ts_armed = 0;
  reg [10:0] tx_bytes = 0, tx_patch_off = 0;
  wire [10:0] ia, ib;
- wire finish_a, finish_b;
+ wire finish_a, finish_b, sfd_a, sfd_b;
+ wire sg_req_a, ctrl_req_a, tx_act_a, tx_bb_a;
+ wire sg_req_b, ctrl_req_b, tx_act_b, tx_bb_b;
+ wire sg_grant_a, ctrl_grant_a, sg_grant_b, ctrl_grant_b;
+ wire [2:0] sg_tx_a, sg_tx_b;
  wire [31:0] lost_a, lost_b, sent_a, sent_b;
+
+ wire ctrl_target_ok_wd = wd[11] ? (ctrl[5] && !portb_aes50_owned) : (ctrl[4] && !porta_aes50_owned);
+ wire ctrl_owner_lost   = tx_link ? (!ctrl[5] || portb_aes50_owned) : (!ctrl[4] || porta_aes50_owned);
 
  always @(posedge clk) begin
   if (wr && (wr_addr[14:11] == 4'd2) && !sending) ctrl_ram[wr_addr[10:0]] <= wd[7:0];
   cb <= ctrl_ram[tx_link ? ib : ia];
-  if (finish_a || finish_b) sending <= 1'b0;
-  if (wr && (wr_addr == REG_TX_CTRL) && !sending && (wd[10:0] >= 11'd60) && (wd[10:0] <= 11'd1518)) begin
-   sending      <= 1'b1;
-   tx_link      <= wd[11];
-   tx_bytes     <= wd[10:0];
-   tx_patch_en  <= wd[15];
-   tx_patch_off <= wd[26:16];
+
+  if (clr_tx_aborted) tx_aborted <= 1'b0;
+  if (clr_tx_ts)      tx_ts_valid <= 1'b0;
+
+  if (finish_a || finish_b) begin
+   sending     <= 1'b0;
+   tx_started  <= 1'b0;
+   tx_ts_armed <= 1'b0;
+  end else if (sending && !tx_started) begin
+   if (ctrl_grant_a || ctrl_grant_b) begin
+    tx_started <= 1'b1;
+   end else if (ctrl_owner_lost) begin
+    sending     <= 1'b0;
+    tx_aborted  <= 1'b1;
+    tx_ts_armed <= 1'b0;
+   end
+  end
+
+  if (wr && (wr_addr == REG_TX_CTRL) && !sending) begin
+   if ((wd[10:0] >= 11'd60) && (wd[10:0] <= 11'd1518) && ctrl_target_ok_wd && !(wd[27] && tx_ts_valid)) begin
+    sending      <= 1'b1;
+    tx_started   <= 1'b0;
+    tx_aborted   <= 1'b0;
+    tx_link      <= wd[11];
+    tx_bytes     <= wd[10:0];
+    tx_patch_en  <= wd[15];
+    tx_patch_off <= wd[26:16];
+    tx_ts_armed  <= wd[27];
+   end else begin
+    tx_aborted   <= 1'b1;
+   end
+  end
+
+  // Shared 6-cycle Gray64 decoder (serves tick_latch and egress SFD tx_ts_armed)
+  if (tick_latch) begin
+   tick_hold <= gray64;
+   tick_pend <= 1'b1;
+  end
+  if (tx_ts_armed && !tx_ts_valid && (sfd_a || sfd_b)) begin
+   tx_ts_hold <= gray64;
+   tx_ts_port <= sfd_b;
+   tx_ts_pend <= 1'b1;
+  end
+
+  if (gdec_step == 3'd0) begin
+   if (tick_pend) begin
+    gdec_reg   <= tick_hold;
+    gdec_is_tx <= 1'b0;
+    tick_pend  <= 1'b0;
+    gdec_step  <= 3'd1;
+   end else if (tx_ts_pend) begin
+    gdec_reg   <= tx_ts_hold;
+    gdec_is_tx <= 1'b1;
+    tx_ts_pend <= 1'b0;
+    gdec_step  <= 3'd1;
+   end
+  end else begin
+   case (gdec_step)
+    3'd1: begin gdec_reg <= gdec_reg ^ (gdec_reg >> 1);  gdec_step <= 3'd2; end
+    3'd2: begin gdec_reg <= gdec_reg ^ (gdec_reg >> 2);  gdec_step <= 3'd3; end
+    3'd3: begin gdec_reg <= gdec_reg ^ (gdec_reg >> 4);  gdec_step <= 3'd4; end
+    3'd4: begin gdec_reg <= gdec_reg ^ (gdec_reg >> 8);  gdec_step <= 3'd5; end
+    3'd5: begin gdec_reg <= gdec_reg ^ (gdec_reg >> 16); gdec_step <= 3'd6; end
+    default: begin
+     if (gdec_is_tx) begin
+      tx_ts_bin   <= gdec_reg ^ (gdec_reg >> 32);
+      tx_ts_valid <= 1'b1;
+     end else begin
+      tick_bin    <= gdec_reg ^ (gdec_reg >> 32);
+     end
+     gdec_step <= 3'd0;
+    end
+   endcase
   end
  end
 
  wire tx_cfg_wr = wr && (wr_addr[14:7] == 8'h02); // 0x0100..0x017F
  tx_port #(.PORT(0)) porta(
-  clk, PLL_OUT, ctrl[4], now, active_token, active_bank, swap_pulse, mac,
+  clk, port_a_eth_tx_ok, st_jam, now, phys_now[5:0], active_token, active_bank, swap_pulse, mac,
   tick, beat, ctrl[0], ctrl[1], ctrl[2], trans_state, trans_value,
   tx_cfg_wr, wr_addr[6:0], wd,
-  tx_we, {local_st[5:0], ch}, fp,
-  sending && !tx_link, tx_bytes, tx_patch_en, tx_patch_off, ia, cb, finish_a,
-  ta, lost_a, sent_a
+  hist_addr_a, (tdm_slot_d == 2'd0), hist_q,
+  sending && !tx_link && !tx_started, tx_bytes, tx_patch_en, tx_patch_off, ia, cb, finish_a, sfd_a,
+  sg_grant_a, ctrl_grant_a, sg_req_a, ctrl_req_a, tx_act_a, tx_bb_a,
+  sg_tx_a, lost_a, sent_a
  );
  tx_port #(.PORT(1)) portb(
-  clk, PLL_OUT, ctrl[5], now, active_token, active_bank, swap_pulse, mac,
+  clk, port_b_eth_tx_ok, st_jam, now, phys_now[5:0], active_token, active_bank, swap_pulse, mac,
   tick, beat, ctrl[0], ctrl[1], ctrl[2], trans_state, trans_value,
   tx_cfg_wr, wr_addr[6:0], wd,
-  tx_we, {local_st[5:0], ch}, fp,
-  sending && tx_link, tx_bytes, tx_patch_en, tx_patch_off, ib, cb, finish_b,
-  tb, lost_b, sent_b
+  hist_addr_b, (tdm_slot_d == 2'd1), hist_q,
+  sending &&  tx_link && !tx_started, tx_bytes, tx_patch_en, tx_patch_off, ib, cb, finish_b, sfd_b,
+  sg_grant_b, ctrl_grant_b, sg_req_b, ctrl_req_b, tx_act_b, tx_bb_b,
+  sg_tx_b, lost_b, sent_b
  );
 
- // Register read/write + atomic ACT_ST bank swap
- reg [31:0] miss_snap = 0;
- wire act_reached = ($signed(now - act_st) >= 0);
+ // Per-port non-preempting egress arbiters (strict priority: AES67 > SG audio > MCU ctrl / bridge)
+ localparam [2:0] ARB_IDLE = 3'd0, ARB_A67 = 3'd1, ARB_SG = 3'd2, ARB_CTRL = 3'd3, ARB_SW = 3'd4;
+ reg [2:0] arb_a = ARB_IDLE, arb_b = ARB_IDLE;
+ reg       rr_cs_a = 0, rr_cs_b = 0;
+ reg [5:0] idle_cnt_a = 6'd48, idle_cnt_b = 6'd48;
+
+ wire port_a_idle48 = !ta[2] && (idle_cnt_a == 6'd48);
+ wire port_b_idle48 = !tb[2] && (idle_cnt_b == 6'd48);
+
+ wire a_can_grant = (arb_a == ARB_IDLE) && port_a_idle48 && !porta_aes50_owned && !port_a_block;
+ wire b_can_grant = (arb_b == ARB_IDLE) && port_b_idle48 && !portb_aes50_owned && !port_b_block;
+
+ assign a67_grant_a  = a_can_grant && a67_req_a;
+ assign sg_grant_a   = a_can_grant && !a67_req_a && sg_req_a;
+ wire   pick_sw_a    = sw_ba_req && (!ctrl_req_a || rr_cs_a);
+ assign ctrl_grant_a = a_can_grant && !a67_req_a && !sg_req_a && ctrl_req_a && !pick_sw_a;
+ assign sw_ba_grant  = a_can_grant && !a67_req_a && !sg_req_a && pick_sw_a;
+
+ assign a67_grant_b  = b_can_grant && a67_req_b;
+ assign sg_grant_b   = b_can_grant && !a67_req_b && sg_req_b;
+ wire   pick_sw_b    = sw_ab_req && (!ctrl_req_b || rr_cs_b);
+ assign ctrl_grant_b = b_can_grant && !a67_req_b && !sg_req_b && ctrl_req_b && !pick_sw_b;
+ assign sw_ab_grant  = b_can_grant && !a67_req_b && !sg_req_b && pick_sw_b;
+
+ wire [2:0] eth_ta = (arb_a == ARB_A67)  ? a67_tx_a
+                   : (arb_a == ARB_SG || arb_a == ARB_CTRL) ? sg_tx_a
+                   : (arb_a == ARB_SW)   ? sw_ba_tx : 3'd0;
+ wire [2:0] eth_tb = (arb_b == ARB_A67)  ? a67_tx_b
+                   : (arb_b == ARB_SG || arb_b == ARB_CTRL) ? sg_tx_b
+                   : (arb_b == ARB_SW)   ? sw_ab_tx : 3'd0;
+
+ assign ta = (aes50_active && !aes50_port_active) ? a50_rmii_tx : eth_ta;
+ assign tb = (aes50_active &&  aes50_port_active) ? a50_rmii_tx : eth_tb;
+
+ wire bridge_idle = sw_idle && (arb_a != ARB_SW) && (arb_b != ARB_SW) &&
+                    (!sw_ba_req) && (!sw_ab_req);
 
  always @(posedge clk) begin
-  ack        <= {ack[0], snap_ack};
-  aux        <= {aux[0], PLL_AUX};
+  if (ta[2]) idle_cnt_a <= 6'd0;
+  else if (idle_cnt_a < 6'd48) idle_cnt_a <= idle_cnt_a + 6'd1;
+
+  if (tb[2]) idle_cnt_b <= 6'd0;
+  else if (idle_cnt_b < 6'd48) idle_cnt_b <= idle_cnt_b + 6'd1;
+
+  case (arb_a)
+   ARB_IDLE: begin
+    if (a67_grant_a)       arb_a <= ARB_A67;
+    else if (sg_grant_a)   arb_a <= ARB_SG;
+    else if (ctrl_grant_a) begin arb_a <= ARB_CTRL; rr_cs_a <= 1'b1; end
+    else if (sw_ba_grant)  begin arb_a <= ARB_SW;   rr_cs_a <= 1'b0; end
+   end
+   ARB_A67:  if (!a67_act_a)  arb_a <= ARB_IDLE;
+   ARB_SG:   if (!tx_act_a)   arb_a <= ARB_IDLE;
+   ARB_CTRL: if (!tx_act_a)   arb_a <= ARB_IDLE;
+   ARB_SW:   if (!sw_ba_active) arb_a <= ARB_IDLE;
+   default:  arb_a <= ARB_IDLE;
+  endcase
+
+  case (arb_b)
+   ARB_IDLE: begin
+    if (a67_grant_b)       arb_b <= ARB_A67;
+    else if (sg_grant_b)   arb_b <= ARB_SG;
+    else if (ctrl_grant_b) begin arb_b <= ARB_CTRL; rr_cs_b <= 1'b1; end
+    else if (sw_ab_grant)  begin arb_b <= ARB_SW;   rr_cs_b <= 1'b0; end
+   end
+   ARB_A67:  if (!a67_act_b)  arb_b <= ARB_IDLE;
+   ARB_SG:   if (!tx_act_b)   arb_b <= ARB_IDLE;
+   ARB_CTRL: if (!tx_act_b)   arb_b <= ARB_IDLE;
+   ARB_SW:   if (!sw_ab_active) arb_b <= ARB_IDLE;
+   default:  arb_b <= ARB_IDLE;
+  endcase
+ end
+
+ // AES50 wrapper (A/B 2:1 port mux + Aux UART bridge + 45/78 clock monitors, reads shared hist_ram via TDM slot 3)
+ aes50_wrap aes50(
+  clk, PLL_OUT, phase, now, phys_now[5:0],
+  primary_proto, aes50_en, aes50_port, aes50_sys_mode,
+  clk_src_aes50, aes50_clk_rx_en, a50a_probe_clk_en, a50b_probe_clk_en, a50_probe_pair,
+  eth_seen_a, eth_seen_b, pll_lock_n, clk_active_aes50, ring_clearing,
+  port_a_idle48, port_b_idle48,
+  (arb_a == ARB_IDLE), (arb_b == ARB_IDLE),
+  ra, rb,
+  aes50a_clk1_rx_in, aes50a_clk2_rx_in, aes50b_clk1_rx_in, aes50b_clk2_rx_in,
+  hist_addr_a50, (tdm_slot == 2'd3), (tdm_slot_d == 2'd3), hist_pcm_q,
+  clr_a50_cnt, clr_aux_rx,
+  wr && (wr_addr == REG_AES50_AUX_TX), wd[7:0], wd[8], wd[9],
+  wr && (wr_addr == REG_AES50_AUX_RX),
+  aes50_active, aes50_port_active, cutover_busy, port_a_block, port_b_block, flush_a, flush_b,
+  a50_rmii_tx,
+  aes50a_clk1_rx_nen_out, aes50a_clk1_tx_en_out, aes50a_clk1_tx_out,
+  aes50a_clk2_rx_nen_out, aes50a_clk2_tx_en_out, aes50a_clk2_tx_out,
+  aes50b_clk1_rx_nen_out, aes50b_clk1_tx_en_out, aes50b_clk1_tx_out,
+  aes50b_clk2_rx_nen_out, aes50b_clk2_tx_en_out, aes50b_clk2_tx_out,
+  sel_a50_clk, a50_clk_to_pll,
+  a50_play_we, a50_play_st, a50_play_ch, a50_play_pcm,
+  a50a_clk_48k, a50b_clk_48k, a50a_clk1_48k, a50a_clk2_48k, a50b_clk1_48k, a50b_clk2_48k,
+  a50_rx_ok, a50_aes_ok, a50_tx_started, a50_rx_assm_sticky, a50_fmt, a50_user_rx, a50_fresh_ok,
+  a50_fec_cnt, a50_err_cnt,
+  aux_tx_busy, aux_rx_avail, aux_rx_ovf, aux_rx_gap_sticky, aux_rx_byte, aux_rx_cnt_sat
+ );
+
+ // Register read/write + atomic ACT_ST bank swap + 2-stage 4-group hierarchical SPI readback
+ reg [31:0] miss_snap = 0;
+ reg [31:0] rd_g0 = 0, rd_g1 = 0, rd_g2 = 0, rd_g3 = 0;
+ reg [1:0]  rd_grp = 0;
+ wire act_reached = ($signed(now - act_st) >= 0);
+ wire bank_busy   = tx_bb_a || tx_bb_b || rx_bank_busy;
+
+ wire [1:0] rd_grp_next =
+  (rd_addr[14:7] == 8'h04 || rd_addr[14:11] == 4'd1 || a67_rd_hit ||
+   (rd_addr[14:4] == 11'h005 && !rd_addr[3])) ? 2'd3 :
+  (rd_addr[14:4] == 11'h004 && rd_addr[3:0] != 4'h9) ? 2'd2 :
+  ((rd_addr >= REG_CNT_BAD_A && rd_addr <= REG_CNT_MISSES) || rd_addr == REG_SW_BCAST_DROP) ? 2'd1 :
+  2'd0;
+
+ always @(posedge clk) begin
+  ack       <= {ack[0], snap_ack};
+  aux       <= {aux[0], PLL_AUX};
+  ab0_ack_s <= {ab0_ack_s[0], arm_b0_ack};
+  ab1_ack_s <= {ab1_ack_s[0], arm_b1_ack};
+  pb0_s     <= {pb0_s[0], pend_b0_aud};
+  pb1_s     <= {pb1_s[0], pend_b1_aud};
+
+  if (clr_pll_unlock) pll_unlock_sticky <= 1'b0;
+  else if (done && !pll_locked) pll_unlock_sticky <= 1'b1;
+
   swap_pulse <= 1'b0;
   if (tick) begin
    miss_snap <= misses;
@@ -286,10 +664,7 @@ module top(
     swap_pulse   <= 1'b1;
    end
   end
-  if (tick_latch) begin
-   tick_lo_latch <= cur_tick[31:0];
-   tick_hi_latch <= cur_tick[63:32];
-  end
+  if (swap_pulse) act_apply_a67 <= 1'b0;
 
   if (wr) case (wr_addr)
    REG_CTRL:         ctrl <= wd[7:0];
@@ -304,53 +679,149 @@ module top(
    REG_SHADOW_TOKEN: shadow_token <= wd;
    REG_ACT_ST:       act_st       <= wd;
    REG_ACT_CTRL:     begin
+    act_apply_a67 <= wd[2];
     if (wd[1]) begin act_now <= 1'b1; act_armed <= 1'b0; end
     else if (wd[0]) begin act_armed <= 1'b1; act_now <= 1'b0; end
-    else begin act_armed <= 1'b0; act_now <= 1'b0; end
+    else begin act_armed <= 1'b0; act_now <= 1'b0; act_apply_a67 <= 1'b0; end
    end
    REG_GAIN_TARGET:  shadow_gain <= wd[23:0];
-   REG_GAIN_COMMIT:  begin goal <= shadow_gain; delta <= wd[23:0]; gain_index <= wd[28:24]; greq <= ~greq; end
+   REG_GAIN_COMMIT:  begin
+    goal        <= shadow_gain;
+    delta       <= wd[23:0];
+    gain_index  <= wd[28:24];
+    gain_staged <= wd[29];
+    greq        <= ~greq;
+   end
+   REG_GAIN_EXEC:    begin
+    if (wd[16]) begin exec_t0 <= wd[15:0]; arm_b0_req <= ~arm_b0_req; end
+    if (wd[17]) begin exec_t1 <= wd[15:0]; arm_b1_req <= ~arm_b1_req; end
+   end
    REG_METER_CTRL:   if (sreq == ack[1]) sreq <= ~sreq;
    REG_PHY_MDIO:     phy_ctrl <= wd[3:0];
+   REG_TRI_CTRL:     begin
+    primary_proto     <= (wd[1:0] == 2'd3) ? 2'd0 : wd[1:0];
+    aes50_en          <= wd[2];
+    aes67_tx_en       <= wd[3];
+    switch_fwd_en     <= wd[4];
+    clk_src_aes50     <= wd[5];
+    aes50_sys_mode    <= wd[7] ? 2'b00 : wd[7:6];
+    ip_ctrl_rx_en     <= wd[8];
+    aes50_clk_rx_en   <= wd[9];
+    if (!aes50_active && !cutover_busy) aes50_port <= wd[10];
+    dig_mute          <= wd[11];
+    pll_aux_inv       <= wd[13];
+    a50a_probe_clk_en <= wd[14];
+    a50b_probe_clk_en <= wd[15];
+    a50_probe_pair    <= wd[16];
+    sg_rx_mask_a      <= wd[17];
+    sg_rx_mask_b      <= wd[18];
+   end
+   REG_AES67_TX_SH:      aes67_tx_sh <= wd[7:0];
+   REG_AES67_SRC_IP:     aes67_src_ip <= wd;
+   REG_AES67_TX_CFG:     begin aes67_tx_rtp_pt <= wd[15:8]; aes67_tx_udp_dport <= wd[31:16]; end
+   REG_AES67_TX_MCAST:   aes67_tx_mcast <= wd;
+   REG_AES67_TX_PTP_OFF: aes67_tx_ptp_off <= wd;
+   REG_AES67_RX_PT:      aes67_rx_pt <= wd;
    default: ;
   endcase
 
-  case (rd_addr)
-   REG_ID:           rd <= REG_ID_MAGIC;
-   REG_CTRL:         rd <= {13'd0, aux[1], lock, done, 8'd0, ctrl};
-   REG_MAC_HI:       rd <= mac[47:16];
-   REG_MAC_LO:       rd <= {16'd0, mac[15:0]};
-   REG_NCO_STEP:     rd <= step;
-   REG_TICK_LO:      rd <= tick_lo_latch;
-   REG_TICK_HI:      rd <= tick_hi_latch;
-   REG_ST_NOW:       rd <= now;
-   REG_BEACON_TRANS: rd <= trans_state;
-   REG_BEACON_VAL:   rd <= trans_value;
-   REG_SHADOW_TOKEN: rd <= shadow_token;
-   REG_ACT_ST:       rd <= act_st;
-   REG_ACT_CTRL:     rd <= {swap_count, 14'd0, active_bank, act_armed};
-   REG_METER_CTRL:   rd <= {30'd0, ack[1], sreq};
-   REG_PHY_MDIO:     rd <= {26'd0, phy_run, mdio_sync[1], phy_ctrl};
-   REG_RX_CTRL:      rd <= {16'd0, rx_ctrl_status};
-   REG_RX_TS_LO:     rd <= rx_ts_lo;
-   REG_RX_TS_HI:     rd <= rx_ts_hi;
-   REG_TX_CTRL:      rd <= {31'd0, sending};
-   REG_RX_FILL:      rd <= {fill_valid, 15'd0, fill_err};
-   REG_ACTIVE_TOKEN: rd <= active_token;
-   REG_CNT_BAD_A:    rd <= bad_a;
-   REG_CNT_BAD_B:    rd <= bad_b;
-   REG_CNT_DROP_A:   rd <= drop_a;
-   REG_CNT_DROP_B:   rd <= drop_b;
-   REG_CNT_RX_REJ:   rd <= rejected;
-   REG_CNT_RX_ACC:   rd <= accepted;
-   REG_CNT_TX_LOST_A: rd <= lost_a;
-   REG_CNT_TX_LOST_B: rd <= lost_b;
-   REG_CNT_CTRL_DROP: rd <= ctrl_drops;
-   REG_CNT_MISSES:   rd <= miss_snap;
-   default:
-    if (rd_addr[14:7] == 8'h04)      rd <= {{8{meter[23]}}, meter}; // 0x0200..0x0243
-    else if (rd_addr[14:11] == 4'd1) rd <= {24'd0, ctrl_rx_byte};   // 0x0800..0x0FFF
-    else                             rd <= 32'd0;
+  // Stage 1: 4 localized registered SPI readback sub-buses
+  rd_grp <= rd_grp_next;
+
+  case (rd_addr[4:0])
+   5'h00: rd_g0 <= REG_ID_MAGIC;
+   5'h01: rd_g0 <= {13'd0, aux[1], lock, done, 8'd0, ctrl};
+   5'h02: rd_g0 <= mac[47:16];
+   5'h03: rd_g0 <= {16'd0, mac[15:0]};
+   5'h04: rd_g0 <= step;
+   5'h05: rd_g0 <= tick_lo_latch;
+   5'h06: rd_g0 <= tick_hi_latch;
+   5'h07: rd_g0 <= now;
+   5'h0B: rd_g0 <= trans_state;
+   5'h0C: rd_g0 <= trans_value;
+   5'h0D: rd_g0 <= shadow_token;
+   5'h0E: rd_g0 <= act_st;
+   5'h0F: rd_g0 <= {swap_count, 14'd0, active_bank, act_armed};
+   5'h12: rd_g0 <= {30'd0, ack[1], sreq};
+   5'h13: rd_g0 <= {26'd0, phy_run, mdio_sync[1], phy_ctrl};
+   5'h14: rd_g0 <= {16'd0, rx_ctrl_status};
+   5'h15: rd_g0 <= rx_ts_lo;
+   5'h16: rd_g0 <= rx_ts_hi;
+   5'h17: rd_g0 <= {30'd0, tx_aborted, sending};
+   5'h18: rd_g0 <= {fill_valid, 15'd0, fill_err};
+   5'h19: rd_g0 <= active_token;
+   default: rd_g0 <= 32'd0;
+  endcase
+  if (rd_addr[14:5] != 10'd0) rd_g0 <= 32'd0;
+
+  case (rd_addr[3:0])
+   4'hA: rd_g1 <= bad_a;
+   4'hB: rd_g1 <= bad_b;
+   4'hC: rd_g1 <= drop_a;
+   4'hD: rd_g1 <= drop_b;
+   4'hE: rd_g1 <= rejected;
+   4'hF: rd_g1 <= accepted;
+   4'h0: rd_g1 <= lost_a;
+   4'h1: rd_g1 <= lost_b;
+   4'h2: rd_g1 <= ctrl_drops;
+   4'h3: rd_g1 <= miss_snap;
+   4'h9: rd_g1 <= sw_bcast_drops;
+   default: rd_g1 <= 32'd0;
+  endcase
+
+  case (rd_addr[3:0])
+   4'h0: rd_g2 <= {
+    13'd0,
+    sg_rx_mask_b, sg_rx_mask_a, a50_probe_pair, a50b_probe_clk_en, a50a_probe_clk_en,
+    pll_aux_inv, 1'b0, dig_mute, aes50_port, aes50_clk_rx_en, ip_ctrl_rx_en,
+    aes50_sys_mode, clk_src_aes50, switch_fwd_en, aes67_tx_en, aes50_en, primary_proto
+   };
+   4'h1: rd_g2 <= tx_ts_lo;
+   4'h2: rd_g2 <= tx_ts_hi;
+   4'h3: rd_g2 <= {
+    ring_clearing, clk_active_aes50, pll_locked, tx_ts_port, tx_ts_valid,
+    aux_rx_ovf, aux_rx_avail, aux_tx_busy,
+    a50_user_rx, a50_fmt,
+    a50_rx_assm_sticky, a50_tx_started, a50_aes_ok, a50_rx_ok,
+    a50b_clk_48k, a50a_clk_48k, dup_bcast_alert, sw_flap_alert
+   };
+   4'h5: rd_g2 <= a50_fec_cnt;
+   4'h6: rd_g2 <= a50_err_cnt;
+   4'h8: rd_g2 <= {14'd0, aux_rx_gap_sticky, aux_rx_avail, aux_rx_cnt_sat, aux_rx_byte};
+   4'hA: rd_g2 <= REG_CAP_TRI_V1;
+   4'hB: rd_g2 <= {
+    cutover_busy, pll_unlock_sticky, a50_fresh_ok,
+    a50_cand_b, a50_cand_a, eth_seen_b, eth_seen_a,
+    bridge_idle,
+    a50b_clk2_48k, a50b_clk1_48k, a50a_clk2_48k, a50a_clk1_48k,
+    aes50_port_active, bank_busy, aes50_active, probe_echo_lock,
+    bcast_uniq_b, bcast_uniq_a
+   };
+   4'hC: rd_g2 <= {14'd0, pending_b1_stat, pending_b0_stat, phys_now[15:0]};
+   4'hD: rd_g2 <= {24'd0, aes67_tx_sh};
+   default: rd_g2 <= 32'd0;
+  endcase
+
+  if (rd_addr[14:7] == 8'h04)      rd_g3 <= {{8{meter[23]}}, meter};
+  else if (rd_addr[14:11] == 4'd1) rd_g3 <= {24'd0, ctrl_rx_byte};
+  else if (a67_rd_hit)             rd_g3 <= a67_rx_rdata;
+  else case (rd_addr[2:0])
+   3'd0: rd_g3 <= aes67_src_ip;
+   3'd1: rd_g3 <= {aes67_tx_udp_dport, aes67_tx_rtp_pt, a67_act_port, a67_act_en};
+   3'd2: rd_g3 <= aes67_tx_mcast;
+   3'd3: rd_g3 <= aes67_tx_pkts;
+   3'd4: rd_g3 <= aes67_rx_pkts;
+   3'd5: rd_g3 <= aes67_rx_drop;
+   3'd6: rd_g3 <= aes67_tx_ptp_off;
+   3'd7: rd_g3 <= aes67_rx_pt;
+  endcase
+
+  // Stage 2: 4:1 final SPI read mux
+  case (rd_grp)
+   2'd0: rd <= rd_g0;
+   2'd1: rd <= rd_g1;
+   2'd2: rd <= rd_g2;
+   default: rd <= rd_g3;
   endcase
  end
 endmodule

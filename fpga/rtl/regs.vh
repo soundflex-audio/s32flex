@@ -1,5 +1,6 @@
 // S32 FPGA-MCU SPI register map (mirrored in mcu/s32-core/src/regs.rs)
 localparam [31:0] REG_ID_MAGIC       = 32'h53333202;
+localparam [31:0] REG_CAP_TRI_V1     = 32'h54524901; // "TRI\x01"
 
 localparam [14:0] REG_ID             = 15'h0000;
 localparam [14:0] REG_CTRL           = 15'h0001;
@@ -38,6 +39,33 @@ localparam [14:0] REG_CNT_TX_LOST_A  = 15'h0020;
 localparam [14:0] REG_CNT_TX_LOST_B  = 15'h0021;
 localparam [14:0] REG_CNT_CTRL_DROP  = 15'h0022;
 localparam [14:0] REG_CNT_MISSES     = 15'h0023;
+
+// Tri-protocol, Smart Dual-Port, AES50 and AES67 registers (0x0040..0x0063)
+localparam [14:0] REG_TRI_CTRL       = 15'h0040;
+localparam [14:0] REG_TX_TS_LO       = 15'h0041;
+localparam [14:0] REG_TX_TS_HI       = 15'h0042;
+localparam [14:0] REG_SMART_STAT     = 15'h0043;
+localparam [14:0] REG_SMART_CLR      = 15'h0044;
+localparam [14:0] REG_AES50_FEC_CNT  = 15'h0045;
+localparam [14:0] REG_AES50_ERR_CNT  = 15'h0046;
+localparam [14:0] REG_AES50_AUX_TX   = 15'h0047;
+localparam [14:0] REG_AES50_AUX_RX   = 15'h0048;
+localparam [14:0] REG_SW_BCAST_DROP  = 15'h0049;
+localparam [14:0] REG_CAP_ID         = 15'h004A;
+localparam [14:0] REG_SMART_BCAST    = 15'h004B;
+localparam [14:0] REG_GAIN_EXEC      = 15'h004C;
+localparam [14:0] REG_AES67_TX_SH    = 15'h004D;
+
+localparam [14:0] REG_AES67_SRC_IP   = 15'h0050;
+localparam [14:0] REG_AES67_TX_CFG   = 15'h0051;
+localparam [14:0] REG_AES67_TX_MCAST = 15'h0052;
+localparam [14:0] REG_AES67_TX_PKTS  = 15'h0053;
+localparam [14:0] REG_AES67_RX_PKTS  = 15'h0054;
+localparam [14:0] REG_AES67_RX_DROP  = 15'h0055;
+localparam [14:0] REG_AES67_TX_PTP_OFF = 15'h0056;
+localparam [14:0] REG_AES67_RX_PT    = 15'h0057;
+localparam [14:0] REG_AES67_RX_BASE  = 15'h0058; // 0x0058..0x005F (4 slots x 2 words)
+localparam [14:0] REG_AES67_RX_OFF0  = 15'h0060; // 0x0060..0x0063 (4 slots x 1 word)
 
 localparam [14:0] REG_TX_TABLE_BASE  = 15'h0100;
 localparam [14:0] REG_RX_TABLE_BASE  = 15'h0180;

@@ -2,7 +2,8 @@
  * Behringer S32 / Midas DL32 application slot (GD32F303, behind the locked
  * 8 KB USB-HID bootloader).
  *
- * FLASH: 0x08002000 .. 0x0803FFFF (bootloader blocks 4..0x7F, 248 KB).
+ * FLASH: 0x08002000 .. 0x0803EFFF (bootloader blocks 4..0x7D, 244 KB).
+ * CFG:   0x0803F000 .. 0x0803FFFF (dual 2 KB config pages, 4 KB reserved).
  * RAM:   0x20000000 .. 0x2000BFFF (48 KB). .data/.bss from the bottom, the
  *        main stack from the top; Reset_Handler paints the gap with 0xA5A5A5A5.
  *
@@ -12,7 +13,7 @@
  */
 MEMORY
 {
-    FLASH (rx)  : ORIGIN = 0x08002000, LENGTH = 248K
+    FLASH (rx)  : ORIGIN = 0x08002000, LENGTH = 244K
     RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 48K
 }
 
@@ -71,5 +72,5 @@ SECTIONS
 
 ASSERT(ADDR(.vector_table) == 0x08002000, "vector table must sit at the app base 0x08002000");
 ASSERT(SIZEOF(.vector_table) == (16 + 68) * 4, "vector table must hold 16 + 68 entries");
-ASSERT(_app_end <= 0x08040000, "image exceeds the 248 KB app area");
+ASSERT(_app_end <= 0x0803F000, "image exceeds the 244 KB app area");
 ASSERT(_ebss + _min_stack <= _estack, "less than 4 KB RAM left for the stack");
