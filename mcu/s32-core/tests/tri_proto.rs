@@ -2264,3 +2264,67 @@ fn p2_2_aes67_rx_latency_alignment_validation() {
         assert_eq!(decoded.aes67_rx_slots[0].latency_samples, valid);
     }
 }
+
+#[test]
+fn wrap_32bit_st_and_ms_boundary() {
+    use s32_core::servo::{BeaconOutcome, ClockServo};
+
+    // 1. ClockServo beacon wrap across 0xFFFF_FFFF -> 0x0000_0000 (4800 samples = 100 ms per beacon).
+    let mut servo = ClockServo::new();
+    servo.enter_soe();
+    let mut st: u32 = 0xFFFF_D000;
+    let mut tick: u64 = 100_000_000;
+    assert_eq!(servo.on_master_beacon(tick, st), BeaconOutcome::Referenced);
+    for _ in 0..8 {
+        st = st.wrapping_add(4800);
+        tick = tick.wrapping_add(4800 * 1024);
+        let out = servo.on_master_beacon(tick, st);
+        assert!(
+            matches!(out, BeaconOutcome::Accumulated | BeaconOutcome::Step(_)),
+            "unexpected beacon outcome across ST wrap: {out:?}"
+        );
+    }
+    assert!(st < 0x0001_0000, "ST actually wrapped past 0xFFFF_FFFF");
+    assert_eq!(servo.outliers(), 0, "no false outliers across 32-bit ST wrap");
+
+    // 2. PtpEngine rx_ptp_offset stays invariant across st_now 32-bit wrap.
+    let mut ptp = PtpEngine::new();
+    ptp.init(MAC_M.0, 1_000_000_000, false);
+    ptp.advance_tick(1_000_000_000);
+    let base_st: u32 = 0xFFFF_FFE0;
+    let off0 = ptp.rx_ptp_offset(1_000_000_000, base_st);
+    for s in 1..=64u32 {
+        let t = 1_000_000_000u64 + u64::from(s) * 1024;
+        ptp.advance_tick(t);
+        let off = ptp.rx_ptp_offset(t, base_st.wrapping_add(s));
+        assert_eq!(off, off0, "rx_ptp_offset drifted at sample +{s} across 32-bit ST wrap");
+    }
+
+    // 3. SmartPortManager LACP 2-step promotion works cleanly across now_ms u32 wrap (0xFFFF_FF00 -> 0x0000_0200).
+    let mut sp = SmartPortManager::new();
+    sp.init(MAC_M.0, PortPolicy::AutoSafe, false);
+    let hw = PortHwState {
+        links: LinkStatus { a_up: true, b_up: true },
+        smart_stat: SMART_PLL_LOCKED,
+        smart_bcast: BCAST_ETH_SEEN_A | BCAST_ETH_SEEN_B | BCAST_BRIDGE_IDLE,
+        ctrl_drops: 0,
+    };
+    let t0 = 0xFFFF_FF00u32;
+    let _ = sp.poll(t0, hw);
+
+    let partner = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01];
+    let p_a1 = build_lacpdu_from_partner(partner, 7, 1, 0x0F, [0; 6]);
+    let p_b1 = build_lacpdu_from_partner(partner, 7, 2, 0x0F, [0; 6]);
+    sp.on_rx_frame(t0.wrapping_add(200), Port::A, &p_a1, hw);
+    sp.on_rx_frame(t0.wrapping_add(220), Port::B, &p_b1, hw);
+    let p_a2 = build_lacpdu_from_partner(partner, 7, 1, 0x1F, MAC_M.0);
+    let p_b2 = build_lacpdu_from_partner(partner, 7, 2, 0x1F, MAC_M.0);
+    sp.on_rx_frame(t0.wrapping_add(400), Port::A, &p_a2, hw);
+    sp.on_rx_frame(t0.wrapping_add(420), Port::B, &p_b2, hw);
+    let _ = sp.poll(t0.wrapping_add(450), hw);
+    assert_eq!(
+        sp.role(),
+        EffectivePortRole::Lacp { primary: Port::A },
+        "LACP failed to promote across now_ms u32 wrap"
+    );
+}

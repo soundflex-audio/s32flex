@@ -1015,9 +1015,113 @@ module tb_integrated;
   spi_w32(REG_TRI_CTRL, 32'd0);
   $display("PASS [20] P2-1 storm bucket single-token dual-port arbitration verified");
 
+  // TEST 21: 32-bit ST_NOW wrap-around across 0xFFFF_FFFF -> 0x0000_0000 (ACT_ST, SG TX->RX, AES67 TX->RX)
+  begin : test21_wrap
+   reg [31:0] r3, r4;
+   // Clear any residual TX streams left in the inactive bank by earlier tests before enabling loopback
+   loop_ab = 0;
+   spi_w32(REG_TX_TABLE_BASE + 0, 32'd0);
+   spi_w32(REG_TX_TABLE_BASE + 16 + 0, 32'd0);
+   spi_w32(REG_RX_TABLE_BASE + 0, 32'd0);
+   spi_w32(REG_ACT_CTRL, 32'd2);
+   #45000;
+   loop_ab = 1;
+   spi_w32(REG_CTRL, 32'h000000f8); // Dual TX+RX + codec_nrst
+   // Jam ST_NOW to 0xFFFF_FFE0 (32 samples before 32-bit wrap)
+   spi_r64_tick(tk0);
+   spi_w32(REG_ST_LOAD_TLO, tk0[31:0]);
+   spi_w32(REG_ST_LOAD_THI, tk0[63:32]);
+   spi_w32(REG_ST_LOAD_VAL, 32'hffff_ffe0);
+   #60000; // ~3 samples so jam takes effect cleanly
+   spi_r32(REG_ST_NOW, st0);
+   check(st0 >= 32'hffff_ffe0, "ST_LOAD jammed near 32-bit wrap boundary (0xFFFF_FFE0+)");
+
+   // Program SG TX+RX stream 0 in shadow bank (and ensure slot 1 is disabled) and arm ACT_ST across 0 at 0x0000_0008
+   spi_w32(REG_SHADOW_TOKEN, 32'h57524150); // "WRAP"
+   spi_w32(REG_TX_TABLE_BASE + 16 + 0, 32'd0);
+   spi_w32(REG_TX_TABLE_BASE + 0, (32'd4 << 4) | 32'd1); // en=1, port=A, fpp=8, ch=4
+   spi_w32(REG_TX_TABLE_BASE + 1, 32'h0267aabb);
+   spi_w32(REG_TX_TABLE_BASE + 2, 32'hccdd0055); // sid=0x0055
+   spi_w32(REG_TX_TABLE_BASE + 4, 32'h03020100);
+   spi_w32(REG_RX_TABLE_BASE + 0, (32'd16 << 10) | (32'd4 << 4) | 32'd1); // lat=16, 4ch, fpp=8
+   spi_w32(REG_RX_TABLE_BASE + 1, 32'h0267aabb);
+   spi_w32(REG_RX_TABLE_BASE + 2, 32'hccdd0055);
+   spi_w32(REG_RX_TABLE_BASE + 4, 32'h03020100);
+
+   spi_r32(REG_CNT_RX_ACC, r2);
+   spi_r32(REG_CNT_RX_REJ, r);
+   spi_w32(REG_ACT_ST, 32'h0000_0008);
+   spi_w32(REG_ACT_CTRL, 32'd1); // arm scheduled swap across wrap
+   #40000; // still in 0xFFFF_FFxx -> MUST NOT fire early!
+   spi_r32(REG_ACT_CTRL, r3);
+   spi_r32(REG_ST_NOW, st0);
+   check(r3[0] == 1'b1 && st0[31] == 1'b1, "ACT_ST across wrap did NOT fire prematurely while ST in 0xFFFF_FFxx");
+
+   // Advance ~2.0 ms (~96 samples) across 0xFFFF_FFFF -> 0x0000_0040
+   #2000000;
+   spi_r32(REG_ST_NOW, st0);
+   spi_r32(REG_ACT_CTRL, r3);
+   spi_r32(REG_ACTIVE_TOKEN, r4);
+   check(st0 < 32'h0000_1000 && r3[0] == 1'b0 && r4 == 32'h57524150,
+         "ACT_ST fired accurately after 32-bit ST wrap to 0x0000_0008");
+   spi_r32(REG_CNT_RX_ACC, r3);
+   spi_r32(REG_CNT_RX_REJ, r4);
+   $display("INFO [21a] post-ACT wrap: st=0x%08x acc=%0d->%0d rej=%0d->%0d", st0, r2, r3, r, r4);
+   check(r3 >= r2 + 32'd4 && r4 == r,
+         "SG TX->RX after wrap ACT_ST accepted 4+ frames with 0 rejects");
+
+   // Now jam ST_NOW back to 0xFFFF_FFE0 while SG TX+RX stream is ALREADY ACTIVE so live frames cross 0xFFFF_FFFF -> 0x0000_0000!
+   spi_r64_tick(tk0);
+   spi_w32(REG_ST_LOAD_TLO, tk0[31:0]);
+   spi_w32(REG_ST_LOAD_THI, tk0[63:32]);
+   spi_w32(REG_ST_LOAD_VAL, 32'hffff_ffe0);
+   #60000;
+   spi_r32(REG_CNT_RX_ACC, r2);
+   spi_r32(REG_CNT_RX_REJ, r);
+   #1500000; // ~72 samples directly across 0xFFFF_FFE0 -> 0x0000_0028
+   spi_r32(REG_ST_NOW, st0);
+   spi_r32(REG_CNT_RX_ACC, r3);
+   spi_r32(REG_CNT_RX_REJ, r4);
+   $display("INFO [21b] live SG wrap: st=0x%08x acc=%0d->%0d rej=%0d->%0d", st0, r2, r3, r, r4);
+   check(st0 < 32'h0000_1000 && r3 >= r2 + 32'd6 && r4 == r,
+         "Live SG TX->RX accepted 6+ frames continuously across 32-bit ST wrap with 0 rejects");
+
+   // Disable SG stream and test AES67 TX->RX across 32-bit ST wrap (0xFFFF_FFC0 -> 0x0000_0040)
+   spi_w32(REG_TX_TABLE_BASE + 0, 32'd0);
+   spi_w32(REG_RX_TABLE_BASE + 0, 32'd0);
+   spi_w32(REG_ACT_CTRL, 32'd2);
+   #45000;
+   spi_r64_tick(tk0);
+   spi_w32(REG_ST_LOAD_TLO, tk0[31:0]);
+   spi_w32(REG_ST_LOAD_THI, tk0[63:32]);
+   spi_w32(REG_ST_LOAD_VAL, 32'hffff_ffc0);
+   #60000;
+   spi_r32(REG_ST_NOW, st0);
+   spi_w32(REG_AES67_SRC_IP, 32'hc0a8010a);
+   spi_w32(REG_AES67_TX_MCAST, 32'hef450001);
+   spi_w32(REG_AES67_TX_PTP_OFF, 32'h00010000);
+   spi_w32(REG_AES67_TX_CFG, (32'd5004 << 16) | (32'd98 << 8) | 32'h01);
+   spi_w32(REG_AES67_RX_PT, 32'h00000062);
+   spi_w32(REG_AES67_RX_OFF0, (dut.phys_now + 32'h00010000) - st0);
+   spi_w32(REG_AES67_RX_BASE + 0, 32'd0); // disable before re-enable to reset bind
+   spi_w32(REG_AES67_RX_BASE + 1, (32'd24 << 25) | (32'd8 << 21) | (32'd0 << 16) | 32'd5004);
+   spi_w32(REG_AES67_RX_BASE + 0, 32'hef450001);
+   spi_r32(REG_AES67_RX_PKTS, r2);
+   spi_r32(REG_AES67_RX_DROP, r);
+   spi_w32(REG_TRI_CTRL, (32'd1 << 12) | (32'd1 << 3) | 32'd1); // primary=AES67, tx_en=1, ring_clr
+   #2600000; // 2.6 ms (~125 samples, crossing 0xFFFF_FFFF -> 0x0000_0040)
+   spi_r32(REG_ST_NOW, st0);
+   spi_r32(REG_AES67_RX_PKTS, r3);
+   spi_r32(REG_AES67_RX_DROP, r4);
+   check(st0 < 32'h0000_1000 && r3 >= r2 + 32'd2 && r4 == r,
+         "AES67 TX->RX accepted 2+ packets across 32-bit ST wrap with 0 drops");
+   spi_w32(REG_TRI_CTRL, 32'd0);
+   $display("PASS [21] 32-bit ST_NOW wrap-around (0xFFFF_FFFF -> 0x0000_0000) verified across ACT_ST, SG, and AES67");
+  end
+
   if (errors == 0) begin
    $display("ALL 9 INTEGRATED FPGA TESTS PASSED");
-   $display("ALL 20 TRI-PROTOCOL + LEGACY + R1 REGRESSION FPGA TESTS PASSED");
+   $display("ALL 21 TRI-PROTOCOL + LEGACY + REGRESSION FPGA TESTS PASSED");
   end else begin
    $display("INTEGRATED FPGA TESTS FAILED: %0d errors", errors);
    $fatal(1);
