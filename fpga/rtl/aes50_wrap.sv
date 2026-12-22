@@ -511,11 +511,11 @@ module aes50_wrap(
  wire enc_rst   = core_rst_req || (enc_rst_cnt != 2'd0);
  wire enc_req_i = core_aux_tx_req && (commit_wait == 7'd0) && (pages_left != 4'd0);
 
- assign aux_tx_busy = uart_tx_busy || (commit_wait != 7'd0) || (pages_left != 4'd0);
+ assign aux_tx_busy = uart_tx_busy || (commit_wait != 7'd0) || (pages_left != 4'd0) || (enc_rst_cnt != 2'd0);
 
  aes50_uart_tx u_aux_utx(
   .clk_i(clk),
-  .clks_per_bit_i(16'd6),
+  .clks_per_bit_i(enc_rst ? 16'd0 : 16'd6),
   .start_i(uart_tx_start),
   .data_i(uart_tx_data),
   .busy_o(uart_tx_busy),
@@ -526,7 +526,7 @@ module aes50_wrap(
   .clk_i(clk),
   .rst_i(enc_rst),
   .uart_i(uart_tx_line),
-  .clks_per_bit_i(16'd6),
+  .clks_per_bit_i(enc_rst ? 16'd0 : 16'd6),
   .timeout_clks_i(24'd0),
   .fs48_i(1'b1),
   .req_i(enc_req_i),
@@ -549,7 +549,12 @@ module aes50_wrap(
    if (aux_tx_wr && aux_tx_abort) enc_rst_cnt <= 2'd2;
   end else begin
    if (commit_wait != 7'd0) commit_wait <= commit_wait - 7'd1;
-   if (enc_done && (pages_left != 4'd0)) pages_left <= pages_left - 4'd1;
+   if (enc_done && (pages_left != 4'd0)) begin
+    pages_left <= pages_left - 4'd1;
+    // Reset encoder back to delim_bit=0 after final committed page so the next message
+    // always starts with a complete 11-bit opening delimiter after framer idle blocks.
+    if (pages_left == 4'd1) enc_rst_cnt <= 2'd2;
+   end
 
    if (aux_tx_wr && !aux_tx_abort) begin
     uart_tx_start <= 1'b1;
@@ -580,7 +585,7 @@ module aes50_wrap(
   .aux_data_i(core_aux_rx_data),
   .aux_start_i(rx_word_valid && core_aux_rx_first),
   .aux_resync_i(rx_word_valid && core_aux_rx_first && core_aux_rx_gap),
-  .clks_per_bit_i(16'd6),
+  .clks_per_bit_i(core_rst_req ? 16'd0 : 16'd6),
   .uart_o(dec_uart_o),
   .overflow_o(dec_ovf)
  );
@@ -588,7 +593,7 @@ module aes50_wrap(
  aes50_uart_rx u_aux_urx(
   .clk_i(clk),
   .rx_i(dec_uart_o),
-  .clks_per_bit_i(16'd6),
+  .clks_per_bit_i(core_rst_req ? 16'd0 : 16'd6),
   .valid_o(urx_valid),
   .data_o(urx_data)
  );
