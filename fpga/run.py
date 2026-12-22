@@ -103,32 +103,53 @@ def gen_aes50():
 
 def sim():
     aes50_v = gen_aes50()
-    vvp_out = BUILD / "tb_integrated.vvp"
-    run(
-        [
-            "iverilog",
-            "-g2012",
-            "-Irtl",
-            "-o",
-            str(vvp_out),
-            str(aes50_v),
-            "rtl/pll.v",
-            "rtl/clock.sv",
-            "rtl/audio.sv",
-            "rtl/digital.sv",
-            "rtl/tx.sv",
-            "rtl/rx.sv",
-            "rtl/aes67_tx.sv",
-            "rtl/switch.sv",
-            "rtl/aes50_wrap.sv",
-            "rtl/top.sv",
-            "tb/tb_integrated.sv",
-        ],
-        BUILD / "sim_compile.log",
-    )
-    out = run(["vvp", str(vvp_out)], BUILD / "simulation.log")
-    print(out)
-    assert "ALL 9 INTEGRATED FPGA TESTS PASSED" in out, "Simulation did not pass"
+    rtl_files = [
+        str(aes50_v),
+        "rtl/pll.v",
+        "rtl/clock.sv",
+        "rtl/audio.sv",
+        "rtl/digital.sv",
+        "rtl/tx.sv",
+        "rtl/rx.sv",
+        "rtl/aes67_tx.sv",
+        "rtl/switch.sv",
+        "rtl/aes50_wrap.sv",
+        "rtl/top.sv",
+    ]
+    suites = [
+        ("tb_integrated", "tb/tb_integrated.sv", "sim_compile.log", "simulation.log",
+         ["ALL 9 INTEGRATED FPGA TESTS PASSED",
+          "ALL 25 TRI-PROTOCOL + LEGACY + REGRESSION + STRESS FPGA TESTS PASSED"]),
+        ("tb_aes50_loop", "tb/tb_aes50_loop.sv", "sim_aes50_compile.log", "simulation_aes50.log",
+         ["ALL 4 AES50 HARDWARE LOOPBACK TESTS PASSED"]),
+    ]
+    vvp_procs = []
+    for name, tb_src, comp_log, sim_log, markers in suites:
+        vvp_out = BUILD / f"{name}.vvp"
+        run(
+            ["iverilog", "-g2012", "-Irtl", "-o", str(vvp_out), *rtl_files, tb_src],
+            BUILD / comp_log,
+        )
+        cmd = ["vvp", str(vvp_out)]
+        print("+", " ".join(cmd), flush=True)
+        p = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        vvp_procs.append((name, p, BUILD / sim_log, markers))
+
+    failed = False
+    for name, p, sim_log, markers in vvp_procs:
+        out, _ = p.communicate()
+        sim_log.write_text(out or "", encoding="utf-8")
+        print(f"=== {name} ===")
+        print(out or "")
+        if p.returncode != 0:
+            failed = True
+            continue
+        for m in markers:
+            if m not in (out or ""):
+                print(f"ERROR: {name} missing expected marker: {m}", file=sys.stderr)
+                failed = True
+    if failed:
+        raise SystemExit(1)
 
 
 def find_clk50_net(top_json):

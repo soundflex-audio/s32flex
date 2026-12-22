@@ -178,8 +178,47 @@ module tb_integrated;
   end
  endtask
 
- reg [7:0] tx_frame[0:255];
- reg [7:0] rx_frame[0:255];
+ reg [7:0] tx_frame[0:1535];
+ reg [7:0] rx_frame[0:1535];
+
+ task automatic spi_byte_fast(input [7:0] tx_b, output [7:0] rx_b);
+  integer k;
+  begin
+   rx_b = 0;
+   for (k = 7; k >= 0; k = k - 1) begin
+    spi_mosi = tx_b[k];
+    #50;
+    spi_clk = 1'b1;
+    rx_b[k] = spi_miso;
+    #50;
+    spi_clk = 1'b0;
+   end
+  end
+ endtask
+
+ task automatic spi_write_ctrl_tx_fast(input integer nbytes);
+  integer k; reg [7:0] d;
+  begin
+   spi_ncs = 1'b0; #100;
+   spi_byte_fast({1'b1, REG_TX_WIN_BASE[14:8]}, d);
+   spi_byte_fast(REG_TX_WIN_BASE[7:0], d);
+   spi_byte_fast(8'h00, d);
+   for (k = 0; k < nbytes; k = k + 1) spi_byte_fast(tx_frame[k], d);
+   #100; spi_ncs = 1'b1; #150;
+  end
+ endtask
+
+ task automatic spi_read_ctrl_rx_fast(input integer nbytes);
+  integer k; reg [7:0] d;
+  begin
+   spi_ncs = 1'b0; #100;
+   spi_byte_fast({1'b0, REG_RX_WIN_BASE[14:8]}, d);
+   spi_byte_fast(REG_RX_WIN_BASE[7:0], d);
+   spi_byte_fast(8'h00, d);
+   for (k = 0; k < nbytes; k = k + 1) spi_byte_fast(8'h00, rx_frame[k]);
+   #100; spi_ncs = 1'b1; #150;
+  end
+ endtask
 
  task automatic spi_write_ctrl_tx(input integer nbytes);
   integer k; reg [7:0] d;
@@ -292,7 +331,7 @@ module tb_integrated;
  reg [63:0] tk0, tk1, rx_ts;
  reg [31:0] meters[0:67];
 
- task automatic check(input cond, input [255:0] msg);
+ task automatic check(input cond, input [511:0] msg);
   begin
    if (!cond) begin
     $display("FAIL: %0s", msg);
@@ -302,7 +341,8 @@ module tb_integrated;
  endtask
 
  // Generic valid-FCS RMII frame injector on Port A (port_sel=0) or Port B (port_sel=1)
- reg [7:0] inj_buf[0:127];
+ reg [7:0] inj_buf[0:1535];
+ reg [31:0] last_inj_fcs = 0;
  task automatic inject_good_frame(input port_sel, input integer nbytes);
   integer b, db;
   reg [31:0] fcs_crc;
@@ -332,6 +372,7 @@ module tb_integrated;
      @(posedge dut.clk);
     end
    end
+   last_inj_fcs = ~fcs_crc;
    for (b = 0; b < 4; b = b + 1) begin
     for (db = 0; db < 4; db = db + 1) begin
      d2 = ~fcs_crc[1:0];
@@ -345,6 +386,137 @@ module tb_integrated;
    if (!port_sel) inj_a_en = 0; else inj_b_en = 0;
   end
  endtask
+
+ // Wire-level RMII TX decoder on Port B (verifies live forwarded payload & wire FCS in TEST 23)
+ integer    mon_b_txen_cycles = 0;
+ integer    mon_b_frames = 0;
+ reg [7:0]  mon_b_buf[0:1535];
+ integer    mon_b_len = 0;
+ reg        mon_b_fcs_ok = 0;
+ reg        mon_b_in = 0;
+ reg [4:0]  mon_b_pre = 0;
+ reg [1:0]  mon_b_di = 0;
+ reg [7:0]  mon_b_sh = 0;
+ reg [31:0] mon_b_crc = 32'hffffffff;
+ integer    mon_b_idx = 0;
+
+ always @(negedge dut.clk) begin
+  if (b_txen) mon_b_txen_cycles <= mon_b_txen_cycles + 1;
+  if (!mon_b_in) begin
+   if ({b_txen, b_txd1, b_txd0} == 3'b101) begin
+    if (mon_b_pre != 5'd31) mon_b_pre <= mon_b_pre + 5'd1;
+   end else begin
+    mon_b_pre <= 5'd0;
+    if ({b_txen, b_txd1, b_txd0} == 3'b111 && mon_b_pre >= 5'd7) begin
+     mon_b_in  <= 1'b1;
+     mon_b_di  <= 2'd0;
+     mon_b_idx <= 0;
+     mon_b_crc <= 32'hffffffff;
+    end
+   end
+  end else if (!b_txen) begin
+   mon_b_in     <= 1'b0;
+   mon_b_len    <= mon_b_idx;
+   mon_b_fcs_ok <= (mon_b_di == 2'd0) && (mon_b_idx >= 64) && (mon_b_crc == 32'hdebb20e3);
+   mon_b_frames <= mon_b_frames + 1;
+  end else begin
+   mon_b_crc <= crc2(mon_b_crc, {b_txd1, b_txd0});
+   mon_b_sh  <= {b_txd1, b_txd0, mon_b_sh[7:2]};
+   if (mon_b_di == 2'd3) begin
+    mon_b_di <= 2'd0;
+    if (mon_b_idx < 1536) mon_b_buf[mon_b_idx] <= {b_txd1, b_txd0, mon_b_sh[7:2]};
+    mon_b_idx <= mon_b_idx + 1;
+   end else begin
+    mon_b_di <= mon_b_di + 2'd1;
+   end
+  end
+ end
+
+ // Wire-level RMII TX decoder on Port A (verifies FCS, AES67 seq/ts/IP csum, SG st in TEST 24 & 25)
+ reg        mon_a_en = 0;
+ integer    mon_a_fcs_bad = 0;
+ integer    mon_a_ip_csum_bad = 0;
+ integer    mon_a_sg_cnt = 0;
+ reg [31:0] mon_a_sg_last_st = 0;
+ integer    mon_a_a67_cnt[0:3];
+ integer    mon_a_a67_seq_drops[0:3];
+ reg [15:0] mon_a_a67_last_seq[0:3];
+ reg [31:0] mon_a_a67_ts_log[0:15];
+ reg [15:0] mon_a_a67_seq_log[0:15];
+ integer    mon_a_a67_s0_log_cnt = 0;
+ reg [7:0]  mon_a_buf[0:1535];
+ reg        mon_a_in = 0;
+ reg [4:0]  mon_a_pre = 0;
+ reg [1:0]  mon_a_di = 0;
+ reg [7:0]  mon_a_sh = 0;
+ reg [31:0] mon_a_crc = 32'hffffffff;
+ integer    mon_a_idx = 0;
+
+ always @(negedge dut.clk) begin
+  if (!mon_a_en) begin
+   mon_a_in  <= 1'b0;
+   mon_a_pre <= 5'd0;
+  end else if (!mon_a_in) begin
+   if ({a_txen, a_txd1, a_txd0} == 3'b101) begin
+    if (mon_a_pre != 5'd31) mon_a_pre <= mon_a_pre + 5'd1;
+   end else begin
+    mon_a_pre <= 5'd0;
+    if ({a_txen, a_txd1, a_txd0} == 3'b111 && mon_a_pre >= 5'd7) begin
+     mon_a_in  <= 1'b1;
+     mon_a_di  <= 2'd0;
+     mon_a_idx <= 0;
+     mon_a_crc <= 32'hffffffff;
+    end
+   end
+  end else if (!a_txen) begin : mon_a_eof
+   integer k, sid_a67;
+   reg [19:0] ip_sum;
+   reg [15:0] rseq;
+   reg [31:0] rts;
+   mon_a_in <= 1'b0;
+   if (mon_a_di != 2'd0 || mon_a_idx < 64 || mon_a_crc != 32'hdebb20e3) begin
+    mon_a_fcs_bad <= mon_a_fcs_bad + 1;
+   end else if (mon_a_buf[12] == 8'h89 && mon_a_buf[13] == 8'h08 &&
+                mon_a_buf[20] == 8'h01 && mon_a_buf[21] == 8'h00 &&
+                mon_a_buf[22] == 8'h01 && mon_a_buf[23] == 8'h00 && mon_a_buf[24] == 8'h00) begin
+    mon_a_sg_cnt     <= mon_a_sg_cnt + 1;
+    mon_a_sg_last_st <= {mon_a_buf[43], mon_a_buf[42], mon_a_buf[41], mon_a_buf[40]};
+   end else if (mon_a_buf[12] == 8'h08 && mon_a_buf[13] == 8'h00 &&
+                mon_a_buf[14] == 8'h45 && mon_a_buf[23] == 8'd17 &&
+                mon_a_buf[30] == 8'hef && mon_a_buf[31] == 8'h45 && mon_a_buf[42] == 8'h80) begin
+    // Verify RFC 791 IPv4 header checksum
+    ip_sum = 20'd0;
+    for (k = 14; k < 34; k = k + 2) ip_sum = ip_sum + {4'd0, mon_a_buf[k], mon_a_buf[k+1]};
+    ip_sum = {4'd0, ip_sum[15:0]} + {16'd0, ip_sum[19:16]};
+    ip_sum = {4'd0, ip_sum[15:0]} + {16'd0, ip_sum[19:16]};
+    if (ip_sum[15:0] != 16'hffff) mon_a_ip_csum_bad <= mon_a_ip_csum_bad + 1;
+    sid_a67 = mon_a_buf[33] - 8'd1;
+    if (sid_a67 >= 0 && sid_a67 < 4) begin
+     rseq = {mon_a_buf[44], mon_a_buf[45]};
+     rts  = {mon_a_buf[46], mon_a_buf[47], mon_a_buf[48], mon_a_buf[49]};
+     if (mon_a_a67_cnt[sid_a67] > 0 && rseq != (mon_a_a67_last_seq[sid_a67] + 16'd1))
+      mon_a_a67_seq_drops[sid_a67] <= mon_a_a67_seq_drops[sid_a67] + 1;
+     mon_a_a67_last_seq[sid_a67] <= rseq;
+     mon_a_a67_cnt[sid_a67]      <= mon_a_a67_cnt[sid_a67] + 1;
+     if (sid_a67 == 0 && mon_a_a67_s0_log_cnt < 16) begin
+      mon_a_a67_ts_log[mon_a_a67_s0_log_cnt]  <= rts;
+      mon_a_a67_seq_log[mon_a_a67_s0_log_cnt] <= rseq;
+      mon_a_a67_s0_log_cnt                    <= mon_a_a67_s0_log_cnt + 1;
+     end
+    end
+   end
+  end else begin
+   mon_a_crc <= crc2(mon_a_crc, {a_txd1, a_txd0});
+   mon_a_sh  <= {a_txd1, a_txd0, mon_a_sh[7:2]};
+   if (mon_a_di == 2'd3) begin
+    mon_a_di <= 2'd0;
+    if (mon_a_idx < 1536) mon_a_buf[mon_a_idx] <= {a_txd1, a_txd0, mon_a_sh[7:2]};
+    mon_a_idx <= mon_a_idx + 1;
+   end else begin
+    mon_a_di <= mon_a_di + 2'd1;
+   end
+  end
+ end
 
  // Frame injector on Port A with deliberate bad FCS
  task automatic inject_bad_fcs_a();
@@ -1119,9 +1291,357 @@ module tb_integrated;
    $display("PASS [21] 32-bit ST_NOW wrap-around (0xFFFF_FFFF -> 0x0000_0000) verified across ACT_ST, SG, and AES67");
   end
 
+  // ==================== HARDWARE STRESS & EDGE-CASE TESTS (22..25) ====================
+
+  // TEST 22: rx.control 8 KiB byte-ring wrap-around (0x1FFF -> 0x0000) & overflow recovery
+  begin : test22_ctrl_ring
+   integer f, b, bad_b, saw_wrap;
+   reg [31:0] drop0, r3;
+   reg [12:0] rbase;
+   loop_ab = 0;
+   spi_w32(REG_TRI_CTRL, 32'd0);
+   spi_w32(REG_CTRL, 32'h0000_00f8);
+   for (i = 0; i < 8; i = i + 1) spi_w32(REG_RX_CTRL, 32'd1);
+
+   // 22a) Inject 11 x 1,000-byte valid SG control frames, popping each so writes wrap cleanly across 0x1FFF -> 0x0000
+   saw_wrap = 0;
+   for (f = 0; f < 11; f = f + 1) begin
+    // Build deterministic 1000-byte SG non-audio control frame addressed to MAC_M
+    inj_buf[0]=8'h02; inj_buf[1]=8'h67; inj_buf[2]=8'haa; inj_buf[3]=8'hbb; inj_buf[4]=8'hcc; inj_buf[5]=8'hdd;
+    inj_buf[6]=8'h00; inj_buf[7]=8'h11; inj_buf[8]=8'h22; inj_buf[9]=8'h33; inj_buf[10]=8'h44; inj_buf[11]=8'h77;
+    inj_buf[12]=8'h89; inj_buf[13]=8'h08; inj_buf[14]=8'h01; inj_buf[15]=8'h05;
+    inj_buf[16]=8'h00; inj_buf[17]=8'h00; inj_buf[18]=8'h00; inj_buf[19]=8'h00;
+    inj_buf[20]=8'h02; inj_buf[21]=8'h00; inj_buf[22]=8'h02; inj_buf[23]=8'h00; inj_buf[24]=8'h05;
+    inj_buf[25]=f[7:0];
+    for (b = 26; b < 1000; b = b + 1) inj_buf[b] = ((f * 37 + b * 13) ^ 8'ha5) & 8'hff;
+    inject_good_frame(1'b0, 1000);
+    #30000;
+    spi_r32(REG_RX_CTRL, r);
+    check(r[15:12] == 4'd1 && r[11] == 1'b0 && r[10:0] == 11'd1000,
+          "TEST 22a: 1000-byte control frame received on Port A");
+    rbase = dut.rx.c_rd_base;
+    if (({1'b0, rbase} + 14'd1000) > 14'd8192) begin
+     // Straddles 0x1FFF -> 0x0000: verify ALL 1,000 bytes via REG_RX_WIN_BASE!
+     saw_wrap = saw_wrap + 1;
+     spi_read_ctrl_rx_fast(1000);
+     bad_b = 0;
+     for (b = 0; b < 1000; b = b + 1) if (rx_frame[b] !== inj_buf[b]) bad_b = bad_b + 1;
+     check(bad_b == 0, "TEST 22a: 1000-byte frame straddling 0x1FFF->0x0000 read back byte-exact");
+    end else begin
+     spi_read_ctrl_rx_fast(32);
+     check(rx_frame[25] == f[7:0] && rx_frame[31] == inj_buf[31],
+           "TEST 22a: non-wrapping 1000-byte frame header intact");
+    end
+    spi_w32(REG_RX_CTRL, 32'd1); // pop
+   end
+   check(saw_wrap >= 1, "TEST 22a: rx.control 8 KiB byte-ring actually wrapped across 0x1FFF->0x0000");
+
+   // 22b) Stop popping -> overflow 8 KiB byte-ring (6x1200B=7200B fits, 7th drops) AND 8-slot desc FIFO (2x64B fits, 3rd drops)
+   spi_r32(REG_CNT_CTRL_DROP, drop0);
+   for (f = 0; f < 7; f = f + 1) begin
+    inj_buf[25] = 8'h40 + f[7:0];
+    for (b = 26; b < 1200; b = b + 1) inj_buf[b] = ((f * 53 + b * 7) ^ 8'h3c) & 8'hff;
+    inject_good_frame(1'b0, 1200);
+    #35000;
+   end
+   spi_r32(REG_CNT_CTRL_DROP, r);
+   spi_r32(REG_RX_CTRL, r2);
+   check(r == drop0 + 32'd1 && r2[15:12] == 4'd6,
+         "TEST 22b: 7th 1200 B frame dropped on 8 KiB byte-ring overflow (fill=6, drop+1)");
+
+   for (f = 0; f < 3; f = f + 1) begin
+    inj_buf[25] = 8'h80 + f[7:0];
+    for (b = 26; b < 64; b = b + 1) inj_buf[b] = ((f * 19 + b) ^ 8'h5a) & 8'hff;
+    inject_good_frame(1'b0, 64);
+    #10000;
+   end
+   spi_r32(REG_CNT_CTRL_DROP, r);
+   spi_r32(REG_RX_CTRL, r2);
+   check(r == drop0 + 32'd2 && r2[15:12] == 4'd8,
+         "TEST 22b: 3rd 64 B frame dropped on 8-slot descriptor FIFO overflow (fill=8, drop+2)");
+
+   // Verify already-queued frames remain byte-exact intact as we drain all 8 slots
+   for (f = 0; f < 6; f = f + 1) begin
+    spi_r32(REG_RX_CTRL, r);
+    check(r[10:0] == 11'd1200, "TEST 22b: queued 1200 B frame length preserved");
+    if (f == 0 || f == 5) begin
+     spi_read_ctrl_rx_fast(1200);
+     bad_b = 0;
+     if (rx_frame[25] !== (8'h40 + f[7:0])) bad_b = bad_b + 1;
+     for (b = 26; b < 1200; b = b + 1)
+      if (rx_frame[b] !== (((f * 53 + b * 7) ^ 8'h3c) & 8'hff)) bad_b = bad_b + 1;
+     check(bad_b == 0, "TEST 22b: queued 1200 B frame remained 100% byte-exact after overflow");
+    end else begin
+     spi_read_ctrl_rx_fast(32);
+     check(rx_frame[25] == (8'h40 + f[7:0]), "TEST 22b: queued middle 1200 B frame tag intact");
+    end
+    spi_w32(REG_RX_CTRL, 32'd1);
+   end
+   for (f = 0; f < 2; f = f + 1) begin
+    spi_r32(REG_RX_CTRL, r);
+    check(r[10:0] == 11'd64, "TEST 22b: queued 64 B frame length preserved");
+    spi_read_ctrl_rx_fast(64);
+    bad_b = 0;
+    if (rx_frame[25] !== (8'h80 + f[7:0])) bad_b = bad_b + 1;
+    for (b = 26; b < 64; b = b + 1)
+     if (rx_frame[b] !== (((f * 19 + b) ^ 8'h5a) & 8'hff)) bad_b = bad_b + 1;
+    check(bad_b == 0, "TEST 22b: queued 64 B frame remained 100% byte-exact after overflow");
+    spi_w32(REG_RX_CTRL, 32'd1);
+   end
+
+   // Verify popping restores normal reception immediately
+   inj_buf[25] = 8'hfe;
+   for (b = 26; b < 1000; b = b + 1) inj_buf[b] = ((b * 29) ^ 8'h96) & 8'hff;
+   inject_good_frame(1'b0, 1000);
+   #30000;
+   spi_r32(REG_RX_CTRL, r);
+   spi_r32(REG_CNT_CTRL_DROP, r3);
+   check(r[15:12] == 4'd1 && r[10:0] == 11'd1000 && r3 == drop0 + 32'd2,
+         "TEST 22b: popping restored normal 1000 B control reception immediately");
+   spi_read_ctrl_rx_fast(1000);
+   bad_b = 0;
+   for (b = 0; b < 1000; b = b + 1) if (rx_frame[b] !== inj_buf[b]) bad_b = bad_b + 1;
+   check(bad_b == 0, "TEST 22b: post-recovery 1000 B control frame byte-exact");
+   spi_w32(REG_RX_CTRL, 32'd1);
+   $display("PASS [22] rx.control 8 KiB ring wrap (wraps=%0d) & byte/slot overflow recovery verified", saw_wrap);
+  end
+
+  // TEST 23: switch.sv live cross-port forwarding, L2 filtering & sw_flap_alert hard kill
+  begin : test23_switch
+   integer b, bad_b;
+   reg [31:0] wire_fcs;
+   loop_ab = 0;
+   spi_w32(REG_SMART_CLR, 32'h0000_0fff);
+   spi_w32(REG_CTRL, 32'h0000_00f8);
+   spi_w32(REG_TRI_CTRL, (32'd1 << 4)); // switch_fwd_en=1
+   #2000;
+
+   // 23a) Live unicast forwarding Port A -> Port B wire output (payload + wire FCS match!)
+   mon_b_txen_cycles = 0;
+   mon_b_frames      = 0;
+   inj_buf[0]=8'h00; inj_buf[1]=8'h22; inj_buf[2]=8'h33; inj_buf[3]=8'h44; inj_buf[4]=8'h55; inj_buf[5]=8'h66;
+   inj_buf[6]=8'h00; inj_buf[7]=8'haa; inj_buf[8]=8'hbb; inj_buf[9]=8'hcc; inj_buf[10]=8'hdd; inj_buf[11]=8'h01;
+   inj_buf[12]=8'h08; inj_buf[13]=8'h00;
+   for (b = 14; b < 128; b = b + 1) inj_buf[b] = ((b * 41) ^ 8'h7e) & 8'hff;
+   inject_good_frame(1'b0, 128);
+   #25000;
+   check(mon_b_frames == 1 && mon_b_len == 132 && mon_b_fcs_ok == 1'b1,
+         "TEST 23a: unicast frame forwarded Port A -> Port B with valid wire FCS");
+   bad_b = 0;
+   for (b = 0; b < 128; b = b + 1) if (mon_b_buf[b] !== inj_buf[b]) bad_b = bad_b + 1;
+   wire_fcs = {mon_b_buf[131], mon_b_buf[130], mon_b_buf[129], mon_b_buf[128]};
+   check(bad_b == 0 && wire_fcs == last_inj_fcs,
+         "TEST 23a: Port B wire output matches payload byte-for-byte AND exact wire FCS");
+
+   // 23b) L2 filtering: LACP (01:80:C2:00:00:02), 0x88DD (AES50), own MAC_M, own MAC_S -> ZERO bytes on Port B!
+   mon_b_txen_cycles = 0;
+   mon_b_frames      = 0;
+   // LACP 01:80:C2:00:00:02
+   inj_buf[0]=8'h01; inj_buf[1]=8'h80; inj_buf[2]=8'hc2; inj_buf[3]=8'h00; inj_buf[4]=8'h00; inj_buf[5]=8'h02;
+   inj_buf[6]=8'h00; inj_buf[7]=8'haa; inj_buf[8]=8'hbb; inj_buf[9]=8'hcc; inj_buf[10]=8'hdd; inj_buf[11]=8'h02;
+   inj_buf[12]=8'h88; inj_buf[13]=8'h09;
+   inject_good_frame(1'b0, 64);
+   #10000;
+   // AES50 0x88DD
+   inj_buf[0]=8'hff; inj_buf[1]=8'hff; inj_buf[2]=8'hff; inj_buf[3]=8'hff; inj_buf[4]=8'hff; inj_buf[5]=8'hff;
+   inj_buf[6]=8'h00; inj_buf[7]=8'haa; inj_buf[8]=8'hbb; inj_buf[9]=8'hcc; inj_buf[10]=8'hdd; inj_buf[11]=8'h03;
+   inj_buf[12]=8'h88; inj_buf[13]=8'hdd;
+   inject_good_frame(1'b0, 64);
+   #10000;
+   // Own MAC_M (02:67:aa:bb:cc:dd)
+   inj_buf[0]=8'h02; inj_buf[1]=8'h67; inj_buf[2]=8'haa; inj_buf[3]=8'hbb; inj_buf[4]=8'hcc; inj_buf[5]=8'hdd;
+   inj_buf[6]=8'h00; inj_buf[7]=8'haa; inj_buf[8]=8'hbb; inj_buf[9]=8'hcc; inj_buf[10]=8'hdd; inj_buf[11]=8'h04;
+   inj_buf[12]=8'h08; inj_buf[13]=8'h00;
+   inject_good_frame(1'b0, 64);
+   #10000;
+   // Own MAC_S (02:e7:aa:bb:cc:dd)
+   inj_buf[0]=8'h02; inj_buf[1]=8'he7; inj_buf[2]=8'haa; inj_buf[3]=8'hbb; inj_buf[4]=8'hcc; inj_buf[5]=8'hdd;
+   inj_buf[6]=8'h00; inj_buf[7]=8'haa; inj_buf[8]=8'hbb; inj_buf[9]=8'hcc; inj_buf[10]=8'hdd; inj_buf[11]=8'h05;
+   inj_buf[12]=8'h08; inj_buf[13]=8'h00;
+   inject_good_frame(1'b0, 64);
+   #15000;
+   check(mon_b_txen_cycles == 0 && mon_b_frames == 0,
+         "TEST 23b: LACP, 0x88DD, own MAC_M, and own MAC_S blocked with ZERO bytes on Port B");
+
+   // 23c) MAC flap (same non-self src MAC on Port A then Port B) -> sw_flap_alert=1, hard kill, NO auto-re-enable on W1C!
+   inj_buf[0]=8'h00; inj_buf[1]=8'h22; inj_buf[2]=8'h33; inj_buf[3]=8'h44; inj_buf[4]=8'h55; inj_buf[5]=8'h99;
+   inj_buf[6]=8'h00; inj_buf[7]=8'hde; inj_buf[8]=8'had; inj_buf[9]=8'hbe; inj_buf[10]=8'hef; inj_buf[11]=8'h01;
+   inj_buf[12]=8'h08; inj_buf[13]=8'h00;
+   inject_good_frame(1'b0, 64); // Port A learns 00:de:ad:be:ef:01
+   #15000;
+   check(mon_b_frames == 1, "TEST 23c: pre-flap frame forwarded cleanly");
+   inject_good_frame(1'b1, 64); // Port B sees SAME src MAC -> flap!
+   #15000;
+   spi_r32(REG_SMART_STAT, r);
+   spi_r32(REG_SMART_BCAST, r2);
+   check(r[0] == 1'b1 && r2[24] == 1'b1, "TEST 23c: sw_flap_alert == 1 and bridge_idle == 1 after drain");
+
+   // Subsequent frame on Port A must be blocked from forwarding
+   mon_b_txen_cycles = 0;
+   mon_b_frames      = 0;
+   inj_buf[6]=8'h00; inj_buf[7]=8'h11; inj_buf[8]=8'h22; inj_buf[9]=8'h33; inj_buf[10]=8'h44; inj_buf[11]=8'h88;
+   inject_good_frame(1'b0, 64);
+   #15000;
+   check(mon_b_txen_cycles == 0 && mon_b_frames == 0,
+         "TEST 23c: subsequent frame blocked while sw_flap_alert == 1");
+
+   // W1C clear sw_flap_alert ONLY (without re-writing REG_TRI_CTRL) -> MUST NOT auto-re-enable forwarding!
+   spi_w32(REG_SMART_CLR, 32'h0000_0001);
+   spi_r32(REG_SMART_STAT, r);
+   check(r[0] == 1'b0, "TEST 23c: W1C cleared sw_flap_alert to 0");
+   inj_buf[6]=8'h00; inj_buf[7]=8'h11; inj_buf[8]=8'h22; inj_buf[9]=8'h33; inj_buf[10]=8'h44; inj_buf[11]=8'h99;
+   inject_good_frame(1'b0, 64);
+   #15000;
+   check(mon_b_txen_cycles == 0 && mon_b_frames == 0,
+         "TEST 23c: W1C clearing sw_flap_alert did NOT auto-re-enable forwarding");
+   spi_w32(REG_TRI_CTRL, 32'd0);
+   spi_w32(REG_SMART_CLR, 32'h0000_0fff);
+   $display("PASS [23] switch.sv live forwarding, L2 filtering & sw_flap_alert hard kill (no auto-re-enable) verified");
+  end
+
+  // TEST 24: Same-port 3-way egress contention (3x fpp=32 11ch SG + 2x AES67 8ch + 1518B MCU ctrl on Port A, >=3 ms)
+  begin : test24_contention
+   integer s, b, mcu_got;
+   reg [31:0] bad_b0, lost_a0;
+   loop_ab = 1;
+   spi_w32(REG_CTRL, 32'h0000_00f8);
+   spi_w32(REG_TRI_CTRL, 32'd0);
+   spi_w32(REG_SMART_CLR, 32'h0000_0fff);
+   for (i = 0; i < 8; i = i + 1) spi_w32(REG_RX_CTRL, 32'd1);
+
+   // Clear shadow bank TX streams 0..7, then program 3 x fpp=32 11-ch SG streams on Port A (slots 0, 1, 2)
+   for (s = 0; s < 8; s = s + 1) spi_w32(REG_TX_TABLE_BASE + s * 16, 32'd0);
+   for (s = 0; s < 3; s = s + 1) begin
+    spi_w32(REG_TX_TABLE_BASE + s * 16 + 0, (32'd11 << 4) | (32'd2 << 2) | 32'd1); // en=1, port=A, fpp=32, 11ch
+    spi_w32(REG_TX_TABLE_BASE + s * 16 + 1, 32'h0267aabb);
+    spi_w32(REG_TX_TABLE_BASE + s * 16 + 2, 32'hccdd0100 + s);
+    spi_w32(REG_TX_TABLE_BASE + s * 16 + 4, 32'h03020100);
+    spi_w32(REG_TX_TABLE_BASE + s * 16 + 5, 32'h07060504);
+    spi_w32(REG_TX_TABLE_BASE + s * 16 + 6, 32'hff0a0908);
+   end
+   // Configure 2 staggered AES67 8-ch TX streams (Stream 0 & Stream 1) on Port A
+   spi_w32(REG_AES67_SRC_IP, 32'hc0a8010a);
+   spi_w32(REG_AES67_TX_MCAST, 32'hef450001);
+   spi_w32(REG_AES67_TX_PTP_OFF, 32'h00020000);
+   spi_w32(REG_AES67_TX_CFG, (32'd5004 << 16) | (32'd98 << 8) | 32'h03); // streams 0 & 1 on Port A
+
+   // Prepare a 1,518-byte MCU raw control frame in ctrl_ram (SG control frame so Port B captures it!)
+   tx_frame[0]=8'h02; tx_frame[1]=8'h67; tx_frame[2]=8'haa; tx_frame[3]=8'hbb; tx_frame[4]=8'hcc; tx_frame[5]=8'hdd;
+   tx_frame[6]=8'h00; tx_frame[7]=8'h55; tx_frame[8]=8'h66; tx_frame[9]=8'h77; tx_frame[10]=8'h88; tx_frame[11]=8'h99;
+   tx_frame[12]=8'h89; tx_frame[13]=8'h08; tx_frame[14]=8'h01; tx_frame[15]=8'h05;
+   tx_frame[16]=8'h00; tx_frame[17]=8'h00; tx_frame[18]=8'h00; tx_frame[19]=8'h00;
+   tx_frame[20]=8'h02; tx_frame[21]=8'h00; tx_frame[22]=8'h02; tx_frame[23]=8'h00; tx_frame[24]=8'h07;
+   for (b = 25; b < 1518; b = b + 1) tx_frame[b] = (b * 17) & 8'hff;
+   spi_write_ctrl_tx_fast(1518);
+
+   // Reset wire monitor & record baselines
+   mon_a_en          = 1'b0;
+   mon_a_fcs_bad     = 0;
+   mon_a_ip_csum_bad = 0;
+   mon_a_sg_cnt      = 0;
+   for (s = 0; s < 4; s = s + 1) begin mon_a_a67_cnt[s] = 0; mon_a_a67_seq_drops[s] = 0; end
+   mon_a_a67_s0_log_cnt = 0;
+   @(negedge dut.clk);
+   mon_a_en = 1'b1;
+
+   spi_r32(REG_CNT_BAD_B, bad_b0);
+   spi_r32(REG_CNT_TX_LOST_A, lost_a0);
+
+   // Launch all 3 SG streams + 2 AES67 streams simultaneously on Port A
+   spi_w32(REG_ACT_CTRL, 32'd2);
+   spi_w32(REG_TRI_CTRL, (32'd1 << 3)); // primary=SG, aes67_tx_en=1
+
+   // Submit 1,518-byte MCU raw control frame twice during 3.3 ms heavy contention
+   #650000;
+   spi_w32(REG_TX_CTRL, 32'd1518); // Port A, max 1,518 B
+   #1000000;
+   spi_r32(REG_RX_CTRL, r);
+   mcu_got = (r[15:12] >= 4'd1 && r[11] == 1'b1 && r[10:0] == 11'd1518) ? 1 : 0;
+   spi_w32(REG_RX_CTRL, 32'd1);
+   spi_w32(REG_TX_CTRL, 32'd1518); // 2nd max 1,518 B contention burst
+   #1700000; // total >= 3.35 ms
+   spi_r32(REG_RX_CTRL, r);
+   if (r[15:12] >= 4'd1 && r[11] == 1'b1 && r[10:0] == 11'd1518) mcu_got = mcu_got + 1;
+   spi_w32(REG_RX_CTRL, 32'd1);
+
+   spi_r32(REG_CNT_TX_LOST_A, r);
+   spi_r32(REG_CNT_BAD_B, r2);
+   check(r == lost_a0 && r == 32'd0, "TEST 24: REG_CNT_TX_LOST_A == 0 under 3-way egress contention");
+   check(r2 == bad_b0 && mon_a_fcs_bad == 0 && mon_a_ip_csum_bad == 0,
+         "TEST 24: 0 bad FCS frames (REG_CNT_BAD_B unchanged) and 0 bad IPv4 checksums");
+   check(mon_a_a67_cnt[0] >= 3 && mon_a_a67_cnt[1] >= 3 &&
+         mon_a_a67_seq_drops[0] == 0 && mon_a_a67_seq_drops[1] == 0,
+         "TEST 24: consecutive AES67 RTP sequence numbers with 0 drops on both streams");
+   check(mon_a_sg_cnt >= 12 && mcu_got == 2,
+         "TEST 24: all 3 fpp=32 SG streams and both 1518 B MCU control frames transmitted cleanly");
+   $display("PASS [24] Same-port 3-way egress contention verified (SG=%0d A67_s0=%0d A67_s1=%0d MCU1518=%0d lostA=%0d badB_d=%0d)",
+            mon_a_sg_cnt, mon_a_a67_cnt[0], mon_a_a67_cnt[1], mcu_got, r, r2 - bad_b0);
+  end
+
+  // TEST 25: SG ST_LOAD +1024-sample jam vs AES67 physical timebase isolation
+  begin : test25_st_load_isolation
+   integer k0;
+   reg [31:0] sg_st_before, sg_st_after, d_ts1, d_ts2;
+   // Run 1 fpp=8 SG TX stream + 1 AES67 TX stream simultaneously on Port A
+   spi_w32(REG_TX_TABLE_BASE + 0, (32'd4 << 4) | 32'd1); // slot 0: fpp=8, 4ch, Port A
+   spi_w32(REG_TX_TABLE_BASE + 1, 32'h0267aabb);
+   spi_w32(REG_TX_TABLE_BASE + 2, 32'hccdd0200);
+   spi_w32(REG_TX_TABLE_BASE + 4, 32'h03020100);
+   spi_w32(REG_TX_TABLE_BASE + 16 + 0, 32'd0);
+   spi_w32(REG_TX_TABLE_BASE + 32 + 0, 32'd0);
+   spi_w32(REG_ACT_CTRL, 32'd2);
+   spi_w32(REG_AES67_TX_CFG, (32'd5004 << 16) | (32'd98 << 8) | 32'h01); // Stream 0 on Port A only
+   #150000;
+
+   // Reset Port A monitor logs cleanly
+   mon_a_en             = 1'b0;
+   mon_a_fcs_bad        = 0;
+   mon_a_ip_csum_bad    = 0;
+   mon_a_sg_cnt         = 0;
+   mon_a_a67_cnt[0]     = 0;
+   mon_a_a67_seq_drops[0] = 0;
+   mon_a_a67_s0_log_cnt = 0;
+   @(negedge dut.clk);
+   mon_a_en = 1'b1;
+
+   // Wait for 1st AES67 packet & SG packets before injecting +1024 ST_LOAD jam
+   wait (mon_a_a67_s0_log_cnt >= 1 && mon_a_sg_cnt >= 2);
+   k0 = mon_a_a67_s0_log_cnt - 1;
+   sg_st_before = mon_a_sg_last_st;
+
+   // Mid-stream inject +1024 sample ST_LOAD jam!
+   #150000;
+   spi_r64_tick(tk0);
+   spi_r32(REG_ST_NOW, st0);
+   spi_w32(REG_ST_LOAD_TLO, tk0[31:0]);
+   spi_w32(REG_ST_LOAD_THI, tk0[63:32]);
+   spi_w32(REG_ST_LOAD_VAL, st0 + 32'd1024);
+
+   // Wait for 2 more consecutive AES67 1 ms packets spanning the jam (k0, k0+1, k0+2)
+   wait (mon_a_a67_s0_log_cnt >= (k0 + 3));
+   #100000;
+   sg_st_after = mon_a_sg_last_st;
+   mon_a_en    = 1'b0;
+
+   d_ts1 = mon_a_a67_ts_log[k0 + 1] - mon_a_a67_ts_log[k0];
+   d_ts2 = mon_a_a67_ts_log[k0 + 2] - mon_a_a67_ts_log[k0 + 1];
+   check((sg_st_after - sg_st_before) >= 32'd900 && (sg_st_after - sg_st_before) <= 32'd1300,
+         "TEST 25: SG TX sample_time genuinely jumped by +1024 on ST_LOAD jam");
+   check(mon_a_a67_seq_log[k0 + 1] == (mon_a_a67_seq_log[k0] + 16'd1) &&
+         mon_a_a67_seq_log[k0 + 2] == (mon_a_a67_seq_log[k0 + 1] + 16'd1),
+         "TEST 25: 3 consecutive AES67 packets spanning jam have consecutive RTP seq");
+   check(d_ts1 == 32'd48 && d_ts2 == 32'd48,
+         "TEST 25: adjacent AES67 packets spanning +1024 SG ST_LOAD jam have exact rtp_ts delta == 48");
+   check(mon_a_fcs_bad == 0 && mon_a_ip_csum_bad == 0,
+         "TEST 25: 0 bad FCS and 0 bad IPv4 checksums across ST_LOAD jam");
+   spi_w32(REG_TRI_CTRL, 32'd0);
+   $display("PASS [25] SG +1024 ST_LOAD jam (sg_st += %0d) vs AES67 physical timebase isolation (d_ts=%0d, %0d) verified",
+            (sg_st_after - sg_st_before), d_ts1, d_ts2);
+  end
+
   if (errors == 0) begin
    $display("ALL 9 INTEGRATED FPGA TESTS PASSED");
-   $display("ALL 21 TRI-PROTOCOL + LEGACY + REGRESSION FPGA TESTS PASSED");
+   $display("ALL 25 TRI-PROTOCOL + LEGACY + REGRESSION + STRESS FPGA TESTS PASSED");
   end else begin
    $display("INTEGRATED FPGA TESTS FAILED: %0d errors", errors);
    $fatal(1);

@@ -725,6 +725,10 @@ module top(
    default: ;
   endcase
 
+  // Hardware safety breaker hard-kill: clear switch_fwd_en so W1C alert clear never auto-re-enables bridging
+  if (sw_flap_alert || dup_bcast_alert || probe_echo_lock)
+   switch_fwd_en <= 1'b0;
+
   // Stage 1: 4 localized registered SPI readback sub-buses
   rd_grp <= rd_grp_next;
 
