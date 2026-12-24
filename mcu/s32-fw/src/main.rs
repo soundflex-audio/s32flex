@@ -38,6 +38,7 @@ pub extern "C" fn s32_main() -> ! {
     board::pwm_set(57);
 
     let mut fpga = RegFpga::new(spi::CompactSpi::new());
+    board::leds(s32_core::leds::LED_FAULT_BOTH);
     loop {
         if board::fpga_load() {
             fpga.bus.init();
@@ -55,7 +56,6 @@ pub extern "C" fn s32_main() -> ! {
         board::con_puts("FPGA: no S32 v2 core, retrying\n");
         board::delay_ms(1000);
     }
-    board::leds(1);
 
     // CS2000-CP is configured exclusively by the FPGA. Wait until CS2000 init finishes,
     // ECP5 PLL locks, and the 49.152 MHz PLL_OUT tick counter is demonstrably advancing
@@ -83,8 +83,14 @@ pub extern "C" fn s32_main() -> ! {
     app.init(DsproS32::new(mac), mac, &mut fpga, &mut b);
     board::iwdg_start(IWDG_RELOAD);
 
+    let mut last_led_ms = board::millis().wrapping_sub(30);
     loop {
         app.poll(&mut fpga, &mut b);
+        let now_ms = board::millis();
+        if now_ms.wrapping_sub(last_led_ms) >= 30 {
+            last_led_ms = now_ms;
+            board::leds(app.poll_status_leds(now_ms, &mut fpga));
+        }
         console_poll(app, &mut fpga, &mut b, mac);
     }
 }

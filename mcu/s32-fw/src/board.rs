@@ -554,8 +554,8 @@ impl Board for S32Board {
         mute_set(state);
     }
 
-    fn set_identify(&mut self, on: bool) {
-        leds(if on { 0xF } else { 1 });
+    fn set_identify(&mut self, _on: bool) {
+        // Driven by `S32App::poll_status_leds()` (offset R/Y/G chase).
     }
 
     fn feed_watchdog(&mut self) {

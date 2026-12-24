@@ -119,7 +119,7 @@ def sim():
     suites = [
         ("tb_integrated", "tb/tb_integrated.sv", "sim_compile.log", "simulation.log",
          ["ALL 9 INTEGRATED FPGA TESTS PASSED",
-          "ALL 25 TRI-PROTOCOL + LEGACY + REGRESSION + STRESS FPGA TESTS PASSED"]),
+          "ALL 26 TRI-PROTOCOL + LEGACY + REGRESSION + STRESS FPGA TESTS PASSED"]),
         ("tb_aes50_loop", "tb/tb_aes50_loop.sv", "sim_aes50_compile.log", "simulation_aes50.log",
          ["ALL 4 AES50 HARDWARE LOOPBACK TESTS PASSED"]),
     ]

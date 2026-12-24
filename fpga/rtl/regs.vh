@@ -55,6 +55,7 @@ localparam [14:0] REG_CAP_ID         = 15'h004A;
 localparam [14:0] REG_SMART_BCAST    = 15'h004B;
 localparam [14:0] REG_GAIN_EXEC      = 15'h004C;
 localparam [14:0] REG_AES67_TX_SH    = 15'h004D;
+localparam [14:0] REG_PORT_ACT       = 15'h004E;
 
 localparam [14:0] REG_AES67_SRC_IP   = 15'h0050;
 localparam [14:0] REG_AES67_TX_CFG   = 15'h0051;

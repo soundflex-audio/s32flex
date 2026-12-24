@@ -2328,3 +2328,225 @@ fn wrap_32bit_st_and_ms_boundary() {
         "LACP failed to promote across now_ms u32 wrap"
     );
 }
+
+#[test]
+fn status_leds_modes_standby_fault_and_identify_chase() {
+    use s32_core::leds::{
+        pack_led_mask, LedInput, StatusLeds, LED_FAULT_BOTH, LED_GREEN, LED_OFF, LED_RED,
+        LED_YELLOW,
+    };
+
+    let mut leds = StatusLeds::new();
+    let up_ab = LinkStatus { a_up: true, b_up: true };
+
+    // 1. Both down -> both off.
+    assert_eq!(
+        leds.update(
+            0,
+            LedInput {
+                role: EffectivePortRole::Single(Port::A),
+                links: LinkStatus { a_up: false, b_up: false },
+                a50_fresh_ok: false,
+                global_fault: false,
+                identify: false,
+                act_a: 0,
+                act_b: 0,
+            }
+        ),
+        pack_led_mask(LED_OFF, LED_OFF)
+    );
+
+    // 2. Manual Policy standby: active Port A blinks yellow on traffic, standby Port B stays solid yellow.
+    let policy_role = EffectivePortRole::ActiveStandby {
+        active: Port::A,
+        reason: StandbyReason::Policy,
+    };
+    let m0 = leds.update(
+        50,
+        LedInput {
+            role: policy_role,
+            links: up_ab,
+            a50_fresh_ok: false,
+            global_fault: false,
+            identify: false,
+            act_a: 1,
+            act_b: 1,
+        },
+    );
+    assert_eq!(m0, pack_led_mask(LED_OFF, LED_YELLOW), "active A blinks off while standby B stays solid yellow");
+    let m1 = leds.update(
+        100,
+        LedInput {
+            role: policy_role,
+            links: up_ab,
+            a50_fresh_ok: false,
+            global_fault: false,
+            identify: false,
+            act_a: 2,
+            act_b: 5,
+        },
+    );
+    assert_eq!(m1, pack_led_mask(LED_YELLOW, LED_YELLOW));
+    // After traffic stops (>120 ms), active A returns to solid yellow.
+    let m2 = leds.update(
+        250,
+        LedInput {
+            role: policy_role,
+            links: up_ab,
+            a50_fresh_ok: false,
+            global_fault: false,
+            identify: false,
+            act_a: 2,
+            act_b: 5,
+        },
+    );
+    assert_eq!(m2, pack_led_mask(LED_YELLOW, LED_YELLOW));
+
+    // 3. Single(A) with B physically linked: B stays solid yellow (no blink even with traffic).
+    let m_single = leds.update(
+        300,
+        LedInput {
+            role: EffectivePortRole::Single(Port::A),
+            links: up_ab,
+            a50_fresh_ok: false,
+            global_fault: false,
+            identify: false,
+            act_a: 2,
+            act_b: 9,
+        },
+    );
+    assert_eq!(m_single, pack_led_mask(LED_YELLOW, LED_YELLOW));
+
+    // 4. Fault standby (LacpLost / LoopEcho / etc.): inactive port is solid red, active stays yellow.
+    for reason in [
+        StandbyReason::LoopEcho,
+        StandbyReason::DupBcast,
+        StandbyReason::SwFlap,
+        StandbyReason::PortIsolation,
+        StandbyReason::LacpLost,
+        StandbyReason::UpgradeLocked,
+    ] {
+        assert_eq!(
+            leds.update(
+                360,
+                LedInput {
+                    role: EffectivePortRole::ActiveStandby { active: Port::A, reason },
+                    links: up_ab,
+                    a50_fresh_ok: false,
+                    global_fault: false,
+                    identify: false,
+                    act_a: 2,
+                    act_b: 9,
+                }
+            ),
+            pack_led_mask(LED_YELLOW, LED_RED)
+        );
+    }
+
+    // 5. AES50 on Port B ignores ETH PHY link_up: green when locked & fresh, red when trial or unlocked.
+    let a50_locked = EffectivePortRole::Aes50 {
+        aes50_port: Port::B,
+        eth_port: Port::A,
+        master: false,
+        trial: false,
+    };
+    assert_eq!(
+        leds.update(
+            400,
+            LedInput {
+                role: a50_locked,
+                links: LinkStatus { a_up: true, b_up: false },
+                a50_fresh_ok: true,
+                global_fault: false,
+                identify: false,
+                act_a: 2,
+                act_b: 9,
+            }
+        ),
+        pack_led_mask(LED_YELLOW, LED_GREEN)
+    );
+    assert_eq!(
+        leds.update(
+            420,
+            LedInput {
+                role: a50_locked,
+                links: LinkStatus { a_up: true, b_up: false },
+                a50_fresh_ok: false,
+                global_fault: false,
+                identify: false,
+                act_a: 2,
+                act_b: 9,
+            }
+        ),
+        pack_led_mask(LED_YELLOW, LED_RED)
+    );
+    assert_eq!(
+        leds.update(
+            440,
+            LedInput {
+                role: EffectivePortRole::Aes50 {
+                    aes50_port: Port::B,
+                    eth_port: Port::A,
+                    master: true,
+                    trial: true,
+                },
+                links: LinkStatus { a_up: true, b_up: false },
+                a50_fresh_ok: true,
+                global_fault: false,
+                identify: false,
+                act_a: 2,
+                act_b: 9,
+            }
+        ),
+        pack_led_mask(LED_YELLOW, LED_RED)
+    );
+
+    // 6. Global PLL fault overrides normal colors to double red.
+    assert_eq!(
+        leds.update(
+            460,
+            LedInput {
+                role: a50_locked,
+                links: up_ab,
+                a50_fresh_ok: true,
+                global_fault: true,
+                identify: false,
+                act_a: 2,
+                act_b: 9,
+            }
+        ),
+        LED_FAULT_BOTH
+    );
+
+    // 7. Identify overrides everything with 3-step R/Y/G offset chase across u32 wrap, then restores.
+    let t0 = 0xFFFF_FF80u32;
+    let chase_in = LedInput {
+        role: a50_locked,
+        links: up_ab,
+        a50_fresh_ok: true,
+        global_fault: true,
+        identify: true,
+        act_a: 2,
+        act_b: 9,
+    };
+    assert_eq!(leds.update(t0, chase_in), pack_led_mask(LED_RED, LED_GREEN));
+    assert_eq!(leds.update(t0.wrapping_add(120), chase_in), pack_led_mask(LED_YELLOW, LED_RED));
+    assert_eq!(leds.update(t0.wrapping_add(240), chase_in), pack_led_mask(LED_GREEN, LED_YELLOW));
+    assert_eq!(leds.update(t0.wrapping_add(360), chase_in), pack_led_mask(LED_RED, LED_GREEN));
+    // Exit Identify -> immediately back to live port state.
+    assert_eq!(
+        leds.update(
+            t0.wrapping_add(390),
+            LedInput {
+                role: a50_locked,
+                links: LinkStatus { a_up: true, b_up: false },
+                a50_fresh_ok: true,
+                global_fault: false,
+                identify: false,
+                act_a: 2,
+                act_b: 9,
+            }
+        ),
+        pack_led_mask(LED_YELLOW, LED_GREEN)
+    );
+}

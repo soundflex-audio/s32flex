@@ -560,10 +560,20 @@ module top(
  assign ta = (aes50_active && !aes50_port_active) ? a50_rmii_tx : eth_ta;
  assign tb = (aes50_active &&  aes50_port_active) ? a50_rmii_tx : eth_tb;
 
+ // Per-port ETH frame activity counters (rising edge of RX CRS_DV or ETH TX_EN while ETH-owned)
+ reg [15:0] port_act_a = 16'd0, port_act_b = 16'd0;
+ reg        port_act_a_d = 1'b0, port_act_b_d = 1'b0;
+ wire       port_act_a_now = !porta_aes50_owned && (ra[2] || eth_ta[2]);
+ wire       port_act_b_now = !portb_aes50_owned && (rb[2] || eth_tb[2]);
+
  wire bridge_idle = sw_idle && (arb_a != ARB_SW) && (arb_b != ARB_SW) &&
                     (!sw_ba_req) && (!sw_ab_req);
 
  always @(posedge clk) begin
+  port_act_a_d <= port_act_a_now;
+  port_act_b_d <= port_act_b_now;
+  if (port_act_a_now && !port_act_a_d) port_act_a <= port_act_a + 16'd1;
+  if (port_act_b_now && !port_act_b_d) port_act_b <= port_act_b + 16'd1;
   if (ta[2]) idle_cnt_a <= 6'd0;
   else if (idle_cnt_a < 6'd48) idle_cnt_a <= idle_cnt_a + 6'd1;
 
@@ -803,6 +813,7 @@ module top(
    };
    4'hC: rd_g2 <= {14'd0, pending_b1_stat, pending_b0_stat, phys_now[15:0]};
    4'hD: rd_g2 <= {24'd0, aes67_tx_sh};
+   4'hE: rd_g2 <= {port_act_b, port_act_a};
    default: rd_g2 <= 32'd0;
   endcase
 
