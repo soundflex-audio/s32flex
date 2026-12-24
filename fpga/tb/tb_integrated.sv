@@ -1682,9 +1682,146 @@ module tb_integrated;
    $display("PASS [26] REG_PORT_ACT per-port counters and AES50 masking verified");
   end
 
+  // TEST 27: SG/AES67 UltraNet P16 A/B mirror (ch 0..15), CS bytes 8/9, ADAT2=0, and dig_mute
+  begin : test27_p16_sg_mirror
+   reg [21:0] p16a_ch[0:7], p16b_ch[0:7];
+   reg [7:0]  cs_bytes[0:10];
+   reg [7:0]  bsr;
+   reg [27:0] word28;
+   reg        prev_b, cur_b, ebit, found, adat2_nz;
+   integer    bit_i, hc_i, c, f_i, bad_comp, bad_par, bad_vu, ok_a, ok_b;
+
+   // Configure AES67 TX->RX loopback on Port A -> B for 2 streams (ch 0..7 & ch 8..15)
+   // Stream 0: 239.69.0.1 -> RX slot 0 (base=0, count=8)
+   // Stream 1: 239.69.0.2 -> RX slot 1 (base=8, count=8)
+   loop_ab = 1'b1;
+   spi_w32(REG_CTRL, 32'h00F8);
+   spi_w32(REG_AES67_SRC_IP, 32'hc0a8010a);
+   spi_w32(REG_AES67_TX_MCAST, 32'hef450001);
+   spi_w32(REG_AES67_TX_PTP_OFF, 32'h00010000);
+   spi_w32(REG_AES67_TX_CFG, (32'd5004 << 16) | (32'd98 << 8));
+   spi_w32(REG_AES67_RX_PT, 32'h00006262);
+   spi_r32(REG_ST_NOW, st0);
+   spi_w32(REG_AES67_RX_OFF0,     (dut.phys_now + 32'h00010000) - st0);
+   spi_w32(REG_AES67_RX_OFF0 + 1, (dut.phys_now + 32'h00010000) - st0);
+   spi_w32(REG_AES67_RX_BASE + 0, 32'd0);
+   spi_w32(REG_AES67_RX_BASE + 2, 32'd0);
+   spi_w32(REG_AES67_RX_BASE + 1, (32'd24 << 25) | (32'd8 << 21) | (32'd0 << 16) | 32'd5004);
+   spi_w32(REG_AES67_RX_BASE + 0, 32'hef450001);
+   spi_w32(REG_AES67_RX_BASE + 3, (32'd24 << 25) | (32'd8 << 21) | (32'd8 << 16) | 32'd5004);
+   spi_w32(REG_AES67_RX_BASE + 2, 32'hef450002);
+   spi_w32(REG_TRI_CTRL, (32'd1 << 12) | (32'd1 << 3) | 32'd1); // primary=AES67, tx_en, ring_clear
+   #200000;
+   spi_w32(REG_AES67_TX_SH, 32'h00000003); // streams 0 & 1 enabled on Port A
+   spi_w32(REG_ACT_CTRL, 32'd6);           // swap_now + apply_aes67_shadow
+   #2500000;
+
+   // Verify ADAT2 stays strictly 0 in non-AES50 mode
+   adat2_nz = 1'b0;
+   for (bit_i = 0; bit_i < 2000; bit_i = bit_i + 1) begin
+    @(negedge pll_out);
+    if (adat2 !== 1'b0) adat2_nz = 1'b1;
+   end
+   check(!adat2_nz, "TEST 27: ADAT2_TX stays strictly 0 in AES67/SG mode");
+
+   // Decode full 384-subframe CS block on P16_A and check bytes 8=0xC0, 9=0xF3 + ch 0..7 mirror
+   bad_comp = 0; bad_par = 0; bad_vu = 0; ok_a = 0; ok_b = 0;
+   for (f_i = 0; f_i < 11; f_i = f_i + 1) cs_bytes[f_i] = 8'd0;
+   bsr = 8'd0; prev_b = p16_ap; found = 1'b0;
+   for (bit_i = 0; bit_i < 40000 && !found; bit_i = bit_i + 1) begin
+    @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);
+    cur_b = p16_ap; ebit = cur_b ^ prev_b; prev_b = cur_b;
+    bsr = {bsr[6:0], ebit};
+    if (bsr == 8'h9C) found = 1'b1;
+   end
+   if (found) begin
+    ok_a = 1;
+    for (f_i = 0; f_i < 88; f_i = f_i + 1) begin
+     if (f_i > 0) begin
+      for (hc_i = 0; hc_i < 8; hc_i = hc_i + 1) begin
+       @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);
+       prev_b = p16_ap;
+      end
+     end
+     word28 = 0;
+     for (hc_i = 0; hc_i < 56; hc_i = hc_i + 1) begin
+      @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);
+      cur_b = p16_ap; ebit = cur_b ^ prev_b; prev_b = cur_b;
+      if (p16_ap !== ~p16_am) bad_comp = bad_comp + 1;
+      if (hc_i[0]) word28[hc_i >> 1] = ebit;
+     end
+     if (^word28) bad_par = bad_par + 1;
+     if (word28[25:24] != 2'b01) bad_vu = bad_vu + 1;
+     cs_bytes[f_i >> 3] = {cs_bytes[f_i >> 3][6:0], word28[26]};
+     if (f_i < 8) p16a_ch[f_i] = word28[23:2];
+    end
+   end
+   check(ok_a == 1 && bad_comp == 0 && bad_par == 0 && bad_vu == 0,
+         "TEST 27: P16_A biphase framing, parity, V=1, U=0, and P/M complement valid");
+   check(cs_bytes[0] == 8'h00 && cs_bytes[7] == 8'h00 &&
+         cs_bytes[8] == 8'hC0 && cs_bytes[9] == 8'hF3 && cs_bytes[10] == 8'h00,
+         "TEST 27: P16_A CS bytes 8=0xC0, 9=0xF3, others 0x00 verified");
+   check(p16a_ch[0] > 22'h004000 && p16a_ch[7] > p16a_ch[0],
+         "TEST 27: P16_A mirrors output ch 0..7 non-zero and increasing");
+
+   // Decode P16_B ch 8..15 mirror
+   bsr = 8'd0; prev_b = p16_bp; found = 1'b0;
+   for (bit_i = 0; bit_i < 40000 && !found; bit_i = bit_i + 1) begin
+    @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);
+    cur_b = p16_bp; ebit = cur_b ^ prev_b; prev_b = cur_b;
+    bsr = {bsr[6:0], ebit};
+    if (bsr == 8'h9C) found = 1'b1;
+   end
+   if (found) begin
+    ok_b = 1;
+    for (c = 0; c < 8; c = c + 1) begin
+     if (c > 0) begin
+      for (hc_i = 0; hc_i < 8; hc_i = hc_i + 1) begin
+       @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);
+       prev_b = p16_bp;
+      end
+     end
+     word28 = 0;
+     for (hc_i = 0; hc_i < 56; hc_i = hc_i + 1) begin
+      @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);
+      cur_b = p16_bp; ebit = cur_b ^ prev_b; prev_b = cur_b;
+      if (p16_bp !== ~p16_bm) bad_comp = bad_comp + 1;
+      if (hc_i[0]) word28[hc_i >> 1] = ebit;
+     end
+     if (^word28) bad_par = bad_par + 1;
+     p16b_ch[c] = word28[23:2];
+    end
+   end
+   check(ok_b == 1 && bad_comp == 0 && bad_par == 0 &&
+         p16b_ch[0] > p16a_ch[7] && p16b_ch[7] > p16b_ch[0],
+         "TEST 27: P16_B mirrors output ch 8..15 (> P16_A[7]) and increasing");
+
+   // Assert dig_mute=1 and verify P16_A decodes strictly 0
+   spi_w32(REG_TRI_CTRL, (32'd1 << 11) | (32'd1 << 3) | 32'd1);
+   #100000;
+   bsr = 8'd0; prev_b = p16_ap; found = 1'b0;
+   for (bit_i = 0; bit_i < 40000 && !found; bit_i = bit_i + 1) begin
+    @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);
+    cur_b = p16_ap; ebit = cur_b ^ prev_b; prev_b = cur_b;
+    bsr = {bsr[6:0], ebit};
+    if (bsr == 8'h9C) found = 1'b1;
+   end
+   word28 = 0;
+   for (hc_i = 0; hc_i < 56; hc_i = hc_i + 1) begin
+    @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);
+    cur_b = p16_ap; ebit = cur_b ^ prev_b; prev_b = cur_b;
+    if (hc_i[0]) word28[hc_i >> 1] = ebit;
+   end
+   check(found && word28[23:2] == 22'd0 && (^word28) == 1'b0,
+         "TEST 27: dig_mute zeroes P16_A wire payload");
+   spi_w32(REG_TRI_CTRL, 32'd0);
+   $display("PASS [27] AES67/SG P16_A/B mirror (CS=0x%02x%02x, A0=0x%06x B7=0x%06x), ADAT2=0, and dig_mute verified",
+            cs_bytes[8], cs_bytes[9], p16a_ch[0], p16b_ch[7]);
+  end
+
   if (errors == 0) begin
    $display("ALL 9 INTEGRATED FPGA TESTS PASSED");
-   $display("ALL 26 TRI-PROTOCOL + LEGACY + REGRESSION + STRESS FPGA TESTS PASSED");
+   $display("ALL 27 TRI-PROTOCOL + LEGACY + REGRESSION + STRESS FPGA TESTS PASSED");
   end else begin
    $display("INTEGRATED FPGA TESTS FAILED: %0d errors", errors);
    $fatal(1);

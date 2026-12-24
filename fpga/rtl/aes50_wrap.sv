@@ -73,6 +73,10 @@ module aes50_wrap(
  output reg [10:0] a50_play_st,
  output reg [4:0]  a50_play_ch,
  output reg [23:0] a50_play_pcm,
+ output reg        a50_p16_we,
+ output reg [10:0] a50_p16_st,
+ output reg [3:0]  a50_p16_ch,
+ output reg [21:0] a50_p16_pcm,
  output           a50a_clk_48k,
  output           a50b_clk_48k,
  output reg       a50a_clk1_48k,
@@ -98,6 +102,7 @@ module aes50_wrap(
  initial begin
   aes50_active = 0; aes50_port_active = 0; flush_a = 0; flush_b = 0;
   a50_play_we = 0; a50_play_st = 0; a50_play_ch = 0; a50_play_pcm = 0;
+  a50_p16_we = 0; a50_p16_st = 0; a50_p16_ch = 0; a50_p16_pcm = 0;
   a50a_clk1_48k = 0; a50a_clk2_48k = 0; a50b_clk1_48k = 0; a50b_clk2_48k = 0;
   a50_rx_assm_sticky = 0; aux_rx_ovf = 0; aux_rx_gap_sticky = 0;
  end
@@ -462,6 +467,7 @@ module aes50_wrap(
 
  always @(posedge clk) begin
   a50_play_we <= 1'b0;
+  a50_p16_we  <= 1'b0;
   if (!aes50_active || core_rst_req || !a50_rx_ok || ring_clearing) begin
    anchored    <= 1'b0;
    blk_play_ok <= 1'b0;
@@ -485,11 +491,17 @@ module aes50_wrap(
    end
 
    if (core_par_out_valid) begin
-    if (blk_play_ok && (primary_proto == 2'd2) && (core_par_out_ch < 6'd28)) begin
+    if (blk_play_ok && (primary_proto == 2'd2) && (core_par_out_ch < 6'd32)) begin
      a50_play_we  <= 1'b1;
      a50_play_st  <= a50_rx_st[10:0] + {8'd0, blk_sidx};
      a50_play_ch  <= core_par_out_ch[4:0];
      a50_play_pcm <= core_par_out_sample;
+    end
+    if (blk_play_ok && (primary_proto == 2'd2) && (core_par_out_ch >= 6'd32) && (core_par_out_ch < 6'd48)) begin
+     a50_p16_we  <= 1'b1;
+     a50_p16_st  <= a50_rx_st[10:0] + {8'd0, blk_sidx};
+     a50_p16_ch  <= core_par_out_ch[3:0];
+     a50_p16_pcm <= core_par_out_sample[23:2];
     end
     if (core_par_out_ch == 6'd47) blk_sidx <= blk_sidx + 3'd1;
    end

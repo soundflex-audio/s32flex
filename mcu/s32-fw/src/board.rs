@@ -25,6 +25,7 @@ const PB0_PREAMP_B1_CS: u32 = 1 << 0;
 const PB1_LATCH_A: u32 = 1 << 1;
 const PB9_LATCH_B: u32 = 1 << 9;
 const PB10_RELAY_EN: u32 = 1 << 10;
+const PB11_MUTE_BTN: u32 = 1 << 11;
 const PB12_DAC_CS: u32 = 1 << 12;
 const PB13_AUX_SCK: u32 = 1 << 13;
 const PB15_AUX_MOSI: u32 = 1 << 15;
@@ -207,6 +208,11 @@ pub fn pwm_set(duty_pct: u32) {
     w16(TIM2_BASE + 0x20, 0x0010);
     w16(TIM2_BASE + 0x2C, ARR as u16);
     w16(TIM2_BASE + 0x38, ((ARR * pct) / 100) as u16);
+}
+
+/// Active-low front-panel `MUTE ALL` switch (`PB11`, configured as pull-up input).
+pub fn mute_button_down() -> bool {
+    (r32(GPIOB + IDR) & PB11_MUTE_BTN) == 0
 }
 
 /// Two-stage analog output mute: soft-mute first, then open the relay after 20 ms.
@@ -560,6 +566,10 @@ impl Board for S32Board {
 
     fn feed_watchdog(&mut self) {
         iwdg_feed();
+    }
+
+    fn mute_switch_active(&mut self) -> bool {
+        mute_button_down()
     }
 
     fn flash_read_page(&mut self, page_idx: u8, offset: usize, out: &mut [u8]) -> bool {

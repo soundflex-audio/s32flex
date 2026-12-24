@@ -87,8 +87,7 @@ module top(
  assign phy_mdio      = (phy_run && phy_ctrl[2]) ? phy_ctrl[1] : 1'bz;
  always @(posedge clk) mdio_sync <= {mdio_sync[0], phy_mdio};
 
- // Unused auxiliary outputs held low.
- assign {P16_A_TXP, P16_A_TXM, P16_B_TXP, P16_B_TXM, ADAT2_TX} = 5'd0;
+ // All back-panel outputs (XLR, ADAT1/2, AES3 A/B, UltraNet P16 A/B) are driven by `outputs`.
 
  // Dual RMII pads pinned to ECP5 SIOLOGIC
  wire [2:0] ra, rb, ta, tb;
@@ -212,6 +211,10 @@ module top(
  wire [10:0] a50_play_st;
  wire [4:0]  a50_play_ch;
  wire [23:0] a50_play_pcm;
+ wire        a50_p16_we;
+ wire [10:0] a50_p16_st;
+ wire [3:0]  a50_p16_ch;
+ wire [21:0] a50_p16_pcm;
  wire a50a_clk_48k, a50b_clk_48k, a50a_clk1_48k, a50a_clk2_48k, a50b_clk1_48k, a50b_clk2_48k;
  wire a50_rx_ok, a50_aes_ok, a50_tx_started, a50_rx_assm_sticky, a50_fresh_ok;
  wire [7:0] a50_fmt, a50_user_rx, aux_rx_byte, aux_rx_cnt_sat;
@@ -317,9 +320,41 @@ module top(
  end
  wire play_valid = !clr_aud_sync[1] && played[35] && (played[34:32] == local_st[10:8]);
 
- // Audio engine and back-panel digital outputs (DAC 0..15, ADAT1 16..23, AES3 A/B 24..27).
+ // Dedicated 128 x 16 x 27-bit AES50 UltraNet side ring (3 DP16KD) for RX channels 32..47.
+ (* ram_style = "block" *) reg [26:0] p16_ring[0:2047];
+ reg [26:0] p16_played_a = 0, p16_played_b = 0;
+ reg [4:0]  p16_ret = 5'd16;
+ reg [6:0]  p16_row = 0;
+ wire [2:0] p16_rd_ch;
+ wire [10:0] p16_ahead = a50_p16_st - now[10:0];
+ wire p16_wr_ok = !ring_clearing && a50_p16_we && (p16_ahead < 11'd120);
+ wire p16_clr_hit = ring_clearing && (clr_idx < 13'd2048);
+ wire [10:0] p16_wa = p16_clr_hit ? clr_idx[10:0]
+                    : (p16_wr_ok ? {a50_p16_st[6:0], a50_p16_ch} : {p16_row, p16_ret[3:0]});
+
+ always @(posedge clk) begin
+  if (tick) begin p16_row <= now[6:0] - 7'd1; p16_ret <= 5'd0; end
+  else if (!ring_clearing && !p16_wr_ok && !p16_ret[4]) p16_ret <= p16_ret + 5'd1;
+
+  if (p16_clr_hit || p16_wr_ok || !p16_ret[4])
+   p16_ring[p16_wa] <= (!ring_clearing && p16_wr_ok) ? {1'b1, a50_p16_st[10:7], a50_p16_pcm} : 27'd0;
+ end
+
+ // Fetch P16 A (ch 32..39) on phase[1:0]==0 and P16 B (ch 40..47) on phase[1:0]==1 into 2 regs.
+ // Note: single read port multiplexed per phase[0]; both settle well before ultranet_tx bc==3.
+ reg [26:0] p16_q = 0;
+ wire p16_q_ok = !clr_aud_sync[1] && p16_q[26] && (p16_q[25:22] == local_st[10:7]);
+ always @(posedge PLL_OUT) begin
+  p16_q <= p16_ring[{local_st[6:0], phase[0], p16_rd_ch}];
+  if (!phase[0]) p16_played_b <= p16_q_ok ? p16_q : 27'd0;
+  else           p16_played_a <= p16_q_ok ? p16_q : 27'd0;
+ end
+
+ wire is_aes50 = (primary_proto == 2'd2);
+
+ // Audio engine and back-panel digital outputs.
  wire [23:0] meter, rendered, tx_pcm24;
- wire        snap_ack, tx_we, out_we;
+ wire        snap_ack, tx_we, out_we, mute_aud;
  wire        arm_b0_ack, arm_b1_ack, pend_b0_aud, pend_b1_aud;
  wire [31:0] fp, misses;
  (* async_reg="true" *) reg [1:0] enable = 0, ack = 0;
@@ -335,18 +370,20 @@ module top(
 
  engine audio(
   PLL_OUT, clk, phase, {AD_DATA3, AD_DATA2, AD_DATA1, AD_DATA0}, phys_sample, enable[1],
-  (primary_proto != 2'd0), dig_mute,
+  (primary_proto != 2'd0), is_aes50, dig_mute,
   played[31:0], play_valid && enable[1],
   greq, gain_staged, gain_index, goal, delta,
   arm_b0_req, exec_t0, arm_b1_req, exec_t1,
   arm_b0_ack, arm_b1_ack, pend_b0_aud, pend_b1_aud,
   sreq, rd_addr[6:0], meter, snap_ack,
-  ch, fp, tx_pcm24, tx_we, out_we, rendered, misses
+  ch, fp, tx_pcm24, tx_we, out_we, rendered, mute_aud, misses
  );
 
  outputs back(
   PLL_OUT, phase, phys_sample[0], out_we, ch, rendered,
-  {DA_DATA1, DA_DATA0}, ADAT1_TX, AES3_A_TXP, AES3_B_TXP
+  is_aes50, mute_aud || !enable[1], p16_played_a[21:0], p16_played_b[21:0], p16_rd_ch,
+  {DA_DATA1, DA_DATA0}, ADAT1_TX, ADAT2_TX, AES3_A_TXP, AES3_B_TXP,
+  P16_A_TXP, P16_A_TXM, P16_B_TXP, P16_B_TXM
  );
  assign AES3_A_TXM = ~AES3_A_TXP;
  assign AES3_B_TXM = ~AES3_B_TXP;
@@ -631,6 +668,7 @@ module top(
   aes50b_clk2_rx_nen_out, aes50b_clk2_tx_en_out, aes50b_clk2_tx_out,
   sel_a50_clk, a50_clk_to_pll,
   a50_play_we, a50_play_st, a50_play_ch, a50_play_pcm,
+  a50_p16_we, a50_p16_st, a50_p16_ch, a50_p16_pcm,
   a50a_clk_48k, a50b_clk_48k, a50a_clk1_48k, a50a_clk2_48k, a50b_clk1_48k, a50b_clk2_48k,
   a50_rx_ok, a50_aes_ok, a50_tx_started, a50_rx_assm_sticky, a50_fmt, a50_user_rx, a50_fresh_ok,
   a50_fec_cnt, a50_err_cnt,

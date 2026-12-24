@@ -366,7 +366,7 @@ module tb_aes50_loop;
    end
   end
 
-  // Feed peer TX parallel audio on every sample_tick
+  // Feed peer TX parallel audio on every sample_tick (ch 32..47 carry distinct UltraNet test pattern)
   peer_par_in_we <= 1'b0;
   if (peer_rst) begin
    peer_tx_aud_busy <= 1'b0;
@@ -382,8 +382,9 @@ module tb_aes50_loop;
    end else begin
     peer_par_in_we     <= 1'b1;
     peer_par_in_ch     <= peer_par_in_ch + 6'd1;
-    peer_par_in_sample <= (peer_rx_audio_seen && (peer_par_in_ch + 6'd1 < 6'd32))
-                        ? peer_rx_audio[peer_par_in_ch + 6'd1] : 24'd0;
+    peer_par_in_sample <= !peer_rx_audio_seen ? 24'd0
+                        : (peer_par_in_ch + 6'd1 < 6'd32) ? peer_rx_audio[peer_par_in_ch + 6'd1]
+                        : (24'h200000 + ({18'd0, (peer_par_in_ch + 6'd1 - 6'd32)} << 12));
    end
   end
  end
@@ -650,6 +651,250 @@ module tb_aes50_loop;
   $display("PASS [A50-1] End-to-End Audio verified (peer_good=%0d bad=%0d slot32_47_nz=%0d dac0=0x%06x dac15=0x%06x)",
            peer_ch0_31_good, peer_ch0_31_bad, peer_ch32_47_nonzero, dac_cap[0], dac_cap[15]);
   $fflush();
+
+  // ==================== A50-5: Wire-Level AES3 Mirror, ADAT1/2, and UltraNet P16 A/B ====================
+  begin : test_a50_5_outputs
+   reg [23:0] a1_ch[0:7], a2_ch[0:7];
+   reg [21:0] p16a_ch[0:7], p16b_ch[0:7];
+   reg [1:0]  p16a_pair[0:7], p16b_pair[0:7];
+   reg [23:0] aesa_l, aesa_r, aesb_l, aesb_r;
+   integer    ok_a1, ok_a2, ok_p16a, ok_p16b, ok_aesa, ok_aesb, bad_comp, bad_par, bad_vu;
+   integer    c, bit_i, sub_i, grp_i, hc_i;
+   reg        prev_b, cur_b, ebit, in_f, found;
+   reg [15:0] asr;
+   reg [7:0]  bsr;
+   reg [27:0] word28;
+   reg [23:0] tmp24;
+
+   // Helper task behavior inlined via small wait loops to decode fresh wire frames
+   // 1) Decode 1 complete ADAT1 frame (ch 16..23) & 1 ADAT2 frame (ch 24..31)
+   ok_a1 = 0; ok_a2 = 0;
+   for (c = 0; c < 8; c = c + 1) begin a1_ch[c] = 0; a2_ch[c] = 0; end
+   // ADAT1
+   asr = 16'hFFFF; prev_b = adat1; found = 1'b0;
+   for (bit_i = 0; bit_i < 600 && !found; bit_i = bit_i + 1) begin
+    @(negedge pll_out); while (dut.phase[1:0] != 2'd1) @(negedge pll_out);
+    cur_b = adat1; ebit = cur_b ^ prev_b; prev_b = cur_b;
+    asr = {asr[14:0], ebit};
+    if (asr == 16'h0021) found = 1'b1;
+   end
+   if (found) begin
+    ok_a1 = 1;
+    for (c = 0; c < 8; c = c + 1) begin
+     tmp24 = 0;
+     for (grp_i = 0; grp_i < 6; grp_i = grp_i + 1) begin
+      for (sub_i = 0; sub_i < 4; sub_i = sub_i + 1) begin
+       @(negedge pll_out); while (dut.phase[1:0] != 2'd1) @(negedge pll_out);
+       cur_b = adat1; ebit = cur_b ^ prev_b; prev_b = cur_b;
+       tmp24 = {tmp24[22:0], ebit};
+      end
+      @(negedge pll_out); while (dut.phase[1:0] != 2'd1) @(negedge pll_out);
+      cur_b = adat1; ebit = cur_b ^ prev_b; prev_b = cur_b;
+      if (!ebit) ok_a1 = 0;
+     end
+     a1_ch[c] = tmp24;
+    end
+   end
+   // ADAT2
+   asr = 16'hFFFF; prev_b = adat2; found = 1'b0;
+   for (bit_i = 0; bit_i < 600 && !found; bit_i = bit_i + 1) begin
+    @(negedge pll_out); while (dut.phase[1:0] != 2'd1) @(negedge pll_out);
+    cur_b = adat2; ebit = cur_b ^ prev_b; prev_b = cur_b;
+    asr = {asr[14:0], ebit};
+    if (asr == 16'h0021) found = 1'b1;
+   end
+   if (found) begin
+    ok_a2 = 1;
+    for (c = 0; c < 8; c = c + 1) begin
+     tmp24 = 0;
+     for (grp_i = 0; grp_i < 6; grp_i = grp_i + 1) begin
+      for (sub_i = 0; sub_i < 4; sub_i = sub_i + 1) begin
+       @(negedge pll_out); while (dut.phase[1:0] != 2'd1) @(negedge pll_out);
+       cur_b = adat2; ebit = cur_b ^ prev_b; prev_b = cur_b;
+       tmp24 = {tmp24[22:0], ebit};
+      end
+      @(negedge pll_out); while (dut.phase[1:0] != 2'd1) @(negedge pll_out);
+      cur_b = adat2; ebit = cur_b ^ prev_b; prev_b = cur_b;
+      if (!ebit) ok_a2 = 0;
+     end
+     a2_ch[c] = tmp24;
+    end
+   end
+   check(ok_a1 == 1 && a1_ch[0] > 24'h010000 && a1_ch[7] > a1_ch[0],
+         "A50-5: ADAT1_TX NRZI-decoded ch 16..23 valid and increasing");
+   check(ok_a2 == 1 && a2_ch[0] > a1_ch[7] && a2_ch[7] > a2_ch[0],
+         "A50-5: ADAT2_TX NRZI-decoded ch 24..31 valid, > ADAT1[7], and increasing");
+   // Verify exact channel identity modulo fade step (adc_val[k] = (0x100 + k) << 12, fade/256 => *(0x100+k)*16)
+   for (c = 0; c < 8; c = c + 1) begin
+    check((a1_ch[c] % ((24'h110 + c) << 4)) == 24'd0 && (a1_ch[c] / ((24'h110 + c) << 4)) >= 24'd64,
+          "A50-5: ADAT1 channel matches exact AES50 RX 16..23 identity");
+    check((a2_ch[c] % ((24'h118 + c) << 4)) == 24'd0 && (a2_ch[c] / ((24'h118 + c) << 4)) >= 24'd64,
+          "A50-5: ADAT2 channel matches exact AES50 RX 24..31 identity");
+   end
+
+   // 2) Decode AES3_A (ch 12/13 mirror) and AES3_B (ch 14/15 mirror)
+   ok_aesa = 0; ok_aesb = 0; aesa_l = 0; aesa_r = 0; aesb_l = 0; aesb_r = 0;
+   bsr = 8'd0; prev_b = aes_ap; found = 1'b0;
+   for (bit_i = 0; bit_i < 40000 && !found; bit_i = bit_i + 1) begin
+    @(negedge pll_out); while (dut.phase[2:0] != 3'd1) @(negedge pll_out);
+    cur_b = aes_ap; ebit = cur_b ^ prev_b; prev_b = cur_b;
+    bsr = {bsr[6:0], ebit};
+    if (bsr == 8'h9C || bsr == 8'h93) found = 1'b1; // Z or X -> subframe A (L)
+   end
+   if (found) begin
+    word28 = 0; ok_aesa = 1;
+    for (hc_i = 0; hc_i < 56; hc_i = hc_i + 1) begin
+     @(negedge pll_out); while (dut.phase[2:0] != 3'd1) @(negedge pll_out);
+     cur_b = aes_ap; ebit = cur_b ^ prev_b; prev_b = cur_b;
+     if (aes_ap !== ~aes_am) ok_aesa = 0;
+     if (hc_i[0]) word28[hc_i >> 1] = ebit;
+    end
+    aesa_l = word28[23:0];
+    // Next 8 transitions = Y preamble for subframe B (R)
+    for (hc_i = 0; hc_i < 8; hc_i = hc_i + 1) begin
+     @(negedge pll_out); while (dut.phase[2:0] != 3'd1) @(negedge pll_out);
+     cur_b = aes_ap; prev_b = cur_b;
+    end
+    word28 = 0;
+    for (hc_i = 0; hc_i < 56; hc_i = hc_i + 1) begin
+     @(negedge pll_out); while (dut.phase[2:0] != 3'd1) @(negedge pll_out);
+     cur_b = aes_ap; ebit = cur_b ^ prev_b; prev_b = cur_b;
+     if (aes_ap !== ~aes_am) ok_aesa = 0;
+     if (hc_i[0]) word28[hc_i >> 1] = ebit;
+    end
+    aesa_r = word28[23:0];
+   end
+   // AES3_B
+   bsr = 8'd0; prev_b = aes_bp; found = 1'b0;
+   for (bit_i = 0; bit_i < 40000 && !found; bit_i = bit_i + 1) begin
+    @(negedge pll_out); while (dut.phase[2:0] != 3'd1) @(negedge pll_out);
+    cur_b = aes_bp; ebit = cur_b ^ prev_b; prev_b = cur_b;
+    bsr = {bsr[6:0], ebit};
+    if (bsr == 8'h9C || bsr == 8'h93) found = 1'b1;
+   end
+   if (found) begin
+    word28 = 0; ok_aesb = 1;
+    for (hc_i = 0; hc_i < 56; hc_i = hc_i + 1) begin
+     @(negedge pll_out); while (dut.phase[2:0] != 3'd1) @(negedge pll_out);
+     cur_b = aes_bp; ebit = cur_b ^ prev_b; prev_b = cur_b;
+     if (aes_bp !== ~aes_bm) ok_aesb = 0;
+     if (hc_i[0]) word28[hc_i >> 1] = ebit;
+    end
+    aesb_l = word28[23:0];
+    for (hc_i = 0; hc_i < 8; hc_i = hc_i + 1) begin
+     @(negedge pll_out); while (dut.phase[2:0] != 3'd1) @(negedge pll_out);
+     cur_b = aes_bp; prev_b = cur_b;
+    end
+    word28 = 0;
+    for (hc_i = 0; hc_i < 56; hc_i = hc_i + 1) begin
+     @(negedge pll_out); while (dut.phase[2:0] != 3'd1) @(negedge pll_out);
+     cur_b = aes_bp; ebit = cur_b ^ prev_b; prev_b = cur_b;
+     if (aes_bp !== ~aes_bm) ok_aesb = 0;
+     if (hc_i[0]) word28[hc_i >> 1] = ebit;
+    end
+    aesb_r = word28[23:0];
+   end
+   check(ok_aesa == 1 && ok_aesb == 1 &&
+         (aesa_l % (24'h10c << 4)) == 24'd0 && (aesa_l / (24'h10c << 4)) >= 24'd64 &&
+         (aesa_r % (24'h10d << 4)) == 24'd0 && (aesa_r / (24'h10d << 4)) >= 24'd64 &&
+         (aesb_l % (24'h10e << 4)) == 24'd0 && (aesb_l / (24'h10e << 4)) >= 24'd64 &&
+         (aesb_r % (24'h10f << 4)) == 24'd0 && (aesb_r / (24'h10f << 4)) >= 24'd64,
+         "A50-5: AES3_A/B mirror exact AES50 ch 12..15 identity with complementary P/M");
+
+   // 3) Decode UltraNet P16_A (AES50 ch 32..39) & P16_B (AES50 ch 40..47)
+   bad_comp = 0; bad_par = 0; bad_vu = 0; ok_p16a = 0; ok_p16b = 0;
+   bsr = 8'd0; prev_b = p16_ap; found = 1'b0;
+   for (bit_i = 0; bit_i < 40000 && !found; bit_i = bit_i + 1) begin
+    @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);
+    cur_b = p16_ap; ebit = cur_b ^ prev_b; prev_b = cur_b;
+    bsr = {bsr[6:0], ebit};
+    if (bsr == 8'h9C) found = 1'b1; // Z preamble = ch 0
+   end
+   if (found) begin
+    ok_p16a = 1;
+    for (c = 0; c < 8; c = c + 1) begin
+     if (c > 0) begin
+      for (hc_i = 0; hc_i < 8; hc_i = hc_i + 1) begin
+       @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);
+       prev_b = p16_ap;
+      end
+     end
+     word28 = 0;
+     for (hc_i = 0; hc_i < 56; hc_i = hc_i + 1) begin
+      @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);
+      cur_b = p16_ap; ebit = cur_b ^ prev_b; prev_b = cur_b;
+      if (p16_ap !== ~p16_am) bad_comp = bad_comp + 1;
+      if (hc_i[0]) word28[hc_i >> 1] = ebit;
+     end
+     if (^word28) bad_par = bad_par + 1;
+     if (word28[25:24] != 2'b01) bad_vu = bad_vu + 1; // U=0, V=1
+     p16a_pair[c] = word28[1:0];
+     p16a_ch[c]   = word28[23:2];
+    end
+   end
+   bsr = 8'd0; prev_b = p16_bp; found = 1'b0;
+   for (bit_i = 0; bit_i < 40000 && !found; bit_i = bit_i + 1) begin
+    @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);
+    cur_b = p16_bp; ebit = cur_b ^ prev_b; prev_b = cur_b;
+    bsr = {bsr[6:0], ebit};
+    if (bsr == 8'h9C) found = 1'b1;
+   end
+   if (found) begin
+    ok_p16b = 1;
+    for (c = 0; c < 8; c = c + 1) begin
+     if (c > 0) begin
+      for (hc_i = 0; hc_i < 8; hc_i = hc_i + 1) begin
+       @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);
+       prev_b = p16_bp;
+      end
+     end
+     word28 = 0;
+     for (hc_i = 0; hc_i < 56; hc_i = hc_i + 1) begin
+      @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);
+      cur_b = p16_bp; ebit = cur_b ^ prev_b; prev_b = cur_b;
+      if (p16_bp !== ~p16_bm) bad_comp = bad_comp + 1;
+      if (hc_i[0]) word28[hc_i >> 1] = ebit;
+     end
+     if (^word28) bad_par = bad_par + 1;
+     if (word28[25:24] != 2'b01) bad_vu = bad_vu + 1;
+     p16b_pair[c] = word28[1:0];
+     p16b_ch[c]   = word28[23:2];
+    end
+   end
+   check(ok_p16a == 1 && ok_p16b == 1 && bad_comp == 0 && bad_par == 0 && bad_vu == 0,
+         "A50-5: P16_A/B biphase framing, parity, V=1, U=0, and P/M complement valid");
+   for (c = 0; c < 8; c = c + 1) begin
+    check(p16a_pair[c] == c[2:1] && p16a_ch[c] == ((24'h200000 + (c << 12)) >> 2),
+          "A50-5: P16_A decoded channel matches exact AES50 RX 32..39 top 22 bits");
+    check(p16b_pair[c] == c[2:1] && p16b_ch[c] == ((24'h208000 + (c << 12)) >> 2),
+          "A50-5: P16_B decoded channel matches exact AES50 RX 40..47 top 22 bits");
+   end
+
+   // 4) dig_mute zeroes P16_A/B and ADAT2 wire audio immediately in AES50 mode
+   spi_w32(REG_TRI_CTRL, (32'd1 << 11) | (32'd1 << 10) | (32'd1 << 5) | (32'd1 << 2) | 32'd2);
+   #100000;
+   bsr = 8'd0; prev_b = p16_ap; found = 1'b0;
+   for (bit_i = 0; bit_i < 40000 && !found; bit_i = bit_i + 1) begin
+    @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);
+    cur_b = p16_ap; ebit = cur_b ^ prev_b; prev_b = cur_b;
+    bsr = {bsr[6:0], ebit};
+    if (bsr == 8'h9C) found = 1'b1;
+   end
+   word28 = 0;
+   for (hc_i = 0; hc_i < 56; hc_i = hc_i + 1) begin
+    @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);
+    cur_b = p16_ap; ebit = cur_b ^ prev_b; prev_b = cur_b;
+    if (hc_i[0]) word28[hc_i >> 1] = ebit;
+   end
+   check(found && word28[23:2] == 22'd0 && (^word28) == 1'b0,
+         "A50-5: dig_mute zeroes P16_A wire payload with valid parity");
+   // Clear dig_mute back to 0 so subsequent tests run unmuted
+   spi_w32(REG_TRI_CTRL, (32'd1 << 10) | (32'd1 << 5) | (32'd1 << 2) | 32'd2);
+   #60000;
+   $display("PASS [A50-5] AES50 wire decode: AES3=0x%06x/0x%06x/0x%06x/0x%06x ADAT1[0]=0x%06x ADAT2[0]=0x%06x P16A[0]=0x%06x P16B[7]=0x%06x",
+            aesa_l, aesa_r, aesb_l, aesb_r, a1_ch[0], a2_ch[0], p16a_ch[0], p16b_ch[7]);
+   $fflush();
+  end
 
   // ==================== A50-2: Aux Whole-Message TX & 128-Cycle RX ====================
   // 2a) Send 16 B 0x05 message from DUT -> Peer via REG_AES50_AUX_TX (commit on final byte only)
@@ -928,7 +1173,7 @@ module tb_aes50_loop;
   end
 
   if (errors == 0) begin
-   $display("ALL 4 AES50 HARDWARE LOOPBACK TESTS PASSED");
+   $display("ALL 5 AES50 HARDWARE LOOPBACK TESTS PASSED");
   end else begin
    $display("AES50 HARDWARE LOOPBACK TESTS FAILED: %0d errors", errors);
    $fatal(1);

@@ -105,6 +105,7 @@ module engine(
  input [31:0] phys_sample,
  input active,
  input play_is_pcm,
+ input is_aes50,
  input dig_mute,
  input [31:0] play_float,
  input play_ok,
@@ -131,6 +132,7 @@ module engine(
  output tx_we,
  output out_we,
  output [23:0] rendered,
+ output mute_aud_out,
  output reg [31:0] misses
 );
  initial begin
@@ -177,6 +179,7 @@ module engine(
  reg [8:0]  saved_scale = 0;
 
  wire mute_aud    = mute_s[1];
+ assign mute_aud_out = mute_aud;
  wire play_pcm    = pcm_s[1];
  wire use_float   = id[5] && !play_pcm;
  wire [23:0] dist_abs  = (a > b) ? (a - b) : (b - a);
@@ -191,7 +194,7 @@ module engine(
  assign tx_pcm24 = quant;
  assign rendered = mute_aud ? 24'd0 : quant;
  assign tx_we    = (slot == 4'd15) && (id < 6'd32);
- assign out_we   = (slot == 4'd15) && (id >= 6'd32) && (id < 6'd60);
+ assign out_we   = (slot == 4'd15) && (id >= 6'd32) && (is_aes50 || (id < 6'd60));
 
  // 68 contiguous DSPro StageGrid 4000 meter slots: 0..31 ADC, 32..39 zero (AES IN), 40..67 outputs.
  wire [6:0] index = (id < 6'd32) ? {2'b00, ch} : (id + 7'd8);
@@ -315,7 +318,7 @@ module engine(
   if (slot == 4'd1 && id < 6'd32) begin
    coeff  <= next_gain;
    sample <= (warmed && active) ? src : 24'd0;
-  end else if (slot == 4'd1 && id < 6'd60) begin
+  end else if (slot == 4'd1 && (is_aes50 || id < 6'd60)) begin
    sample   <= play_float[23:0];
    fade[ch] <= scale;
    if (!mute_aud && !play_ok && fade[ch] != 9'd0) misses <= misses + 32'd1;

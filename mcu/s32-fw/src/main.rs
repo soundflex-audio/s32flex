@@ -35,7 +35,8 @@ pub extern "C" fn s32_main() -> ! {
     #[cfg(feature = "usb-cdc")]
     usbcdc::init();
     board::con_puts("\nS32 SoundGrid MCU\n");
-    board::pwm_set(57);
+    let mut last_mute_btn = board::mute_button_down();
+    board::pwm_set(if last_mute_btn { 0 } else { 57 });
 
     let mut fpga = RegFpga::new(spi::CompactSpi::new());
     board::leds(s32_core::leds::LED_FAULT_BOTH);
@@ -90,6 +91,11 @@ pub extern "C" fn s32_main() -> ! {
         if now_ms.wrapping_sub(last_led_ms) >= 30 {
             last_led_ms = now_ms;
             board::leds(app.poll_status_leds(now_ms, &mut fpga));
+            let mute_btn = board::mute_button_down();
+            if mute_btn != last_mute_btn {
+                last_mute_btn = mute_btn;
+                board::pwm_set(if mute_btn { 0 } else { 57 });
+            }
         }
         console_poll(app, &mut fpga, &mut b, mac);
     }

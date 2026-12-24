@@ -103,6 +103,7 @@ struct TriMockBoard {
     preamp_writes: Vec<u8>,
     flash: MockFlash,
     rebooted: bool,
+    mute_btn: bool,
 }
 
 impl TriMockBoard {
@@ -113,6 +114,7 @@ impl TriMockBoard {
             preamp_writes: Vec::new(),
             flash: MockFlash::new(),
             rebooted: false,
+            mute_btn: false,
         }
     }
 }
@@ -129,6 +131,9 @@ impl Board for TriMockBoard {
     }
     fn set_identify(&mut self, _on: bool) {}
     fn feed_watchdog(&mut self) {}
+    fn mute_switch_active(&mut self) -> bool {
+        self.mute_btn
+    }
     fn flash_read_page(&mut self, page_idx: u8, offset: usize, out: &mut [u8]) -> bool {
         self.flash.read_page(page_idx, offset, out)
     }
@@ -2549,4 +2554,53 @@ fn status_leds_modes_standby_fault_and_identify_chase() {
         ),
         pack_led_mask(LED_YELLOW, LED_GREEN)
     );
+}
+
+#[test]
+fn mute_all_button_forces_muted_and_dig_mute_until_release_delay() {
+    let mut fpga = DualBankFakeFpga::new();
+    let mut board = TriMockBoard::new();
+    let mut app = S32App::new_const();
+    app.init(DsproS32::new(MAC_M), MAC_M, &mut fpga, &mut board);
+
+    // Put device into AES67 primary with internal clock so outputs become Running after 500 ms.
+    let mut cfg = *app.config();
+    cfg.primary_proto = PrimaryProto::Aes67;
+    cfg.clock_mode = ClockMode::Internal;
+    cfg.ip_cfg = IpConfig {
+        mode: IpMode::Static,
+        ip: [192, 168, 1, 50],
+        mask: [255, 255, 255, 0],
+        gw: [192, 168, 1, 1],
+    };
+    assert_eq!(app.config_store.apply(cfg), Ok(true));
+    assert_eq!(app.config_store.save_if_needed(&mut board.flash, false), SaveStatus::Saved);
+    app.init(DsproS32::new(MAC_M), MAC_M, &mut fpga, &mut board);
+
+    board.ms = 100;
+    app.poll(&mut fpga, &mut board);
+    board.ms = 650;
+    app.poll(&mut fpga, &mut board);
+    assert_eq!(app.mute_state(), MuteState::Running);
+    assert_eq!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
+
+    // Holding PB11 immediately enters MuteState::Muted and asserts TRI_DIG_MUTE.
+    board.mute_btn = true;
+    board.ms = 660;
+    app.poll(&mut fpga, &mut board);
+    assert_eq!(app.mute_state(), MuteState::Muted);
+    assert_ne!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
+
+    // Releasing PB11 holds mute for UNMUTE_DELAY_MS (500 ms) before restoring Running.
+    board.mute_btn = false;
+    board.ms = 670;
+    app.poll(&mut fpga, &mut board);
+    assert_eq!(app.mute_state(), MuteState::Muted);
+    board.ms = 1169;
+    app.poll(&mut fpga, &mut board);
+    assert_eq!(app.mute_state(), MuteState::Muted);
+    board.ms = 1170;
+    app.poll(&mut fpga, &mut board);
+    assert_eq!(app.mute_state(), MuteState::Running);
+    assert_eq!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
 }
