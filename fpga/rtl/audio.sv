@@ -190,7 +190,8 @@ module engine(
  fp_gain multiply(clk, slot, sample, id[5] ? out_gain : coeff, use_float, play_float, fp);
  to_pcm round_out(fp, quant);
 
- wire [23:0] meter_val = (id[5] && mute_aud) ? 24'd0 : quant;
+ reg [23:0] meter_q = 0;
+ wire [23:0] meter_val = (id[5] && mute_aud) ? 24'd0 : meter_q;
  assign tx_pcm24 = quant;
  assign rendered = mute_aud ? 24'd0 : quant;
  assign tx_we    = (slot == 4'd15) && (id < 6'd32);
@@ -324,7 +325,10 @@ module engine(
    if (!mute_aud && !play_ok && fade[ch] != 9'd0) misses <= misses + 32'd1;
   end
 
-  if (slot == 4'd13) old <= peak[index];
+  if (slot == 4'd13) begin
+   old     <= peak[index];
+   meter_q <= quant;
+  end
   if (slot == 4'd14 && id < 6'd60) begin
    if (window != snap_ack) snapshot[index] <= old;
    peak[index] <= (window != snap_ack || abs24(meter_val) > abs24(old)) ? meter_val : old;
