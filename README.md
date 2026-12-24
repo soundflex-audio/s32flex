@@ -1,6 +1,12 @@
 # S32flex
 
-Open-source SoundGrid FPGA and MCU firmware for the Behringer S32 stagebox.
+Open-source SoundGrid FPGA and MCU firmware for the Behringer S32 stagebox. Run SoundGrid, AES67 and AES50 on the same device!
+
+## Important: Under Development
+
+This dev branch contains **untested, in-development code** designed to support three protocols (SG, AES67, and AES50) running on the same firmware.
+
+The code in the `main` branch has undergone at least 3 days of stability and field testing on actual hardware, but it supports only the SG protocol.
 
 ## Hardware
 
@@ -30,6 +36,10 @@ cargo test -p s32-core
 cargo build -p s32-fw --target thumbv7m-none-eabi --release
 ```
 
+## Flashing 
+
+Use [s32flasher](https://github.com/soundflex-audio/s32flasher) to flash it in your chromium/Edge browser. Both official Behringer/Midas firmware and s32flex firmware is needed.
+
 ## Firmware Assets
 
 This repository does not include stock Behringer firmware binaries or bootloader XOR keys. Provide your own key file when packing images with `mcu/tools/s32_image.py`.
@@ -40,5 +50,7 @@ GPL-3.0-only ([LICENSE](LICENSE)).
 
 ## Credit
 
+- [WavesProtocol](https://github.com/shaneyake/WavesProtocol)
 - [SoundFlex](https://github.com/soundflex-audio/soundflex)
 - [OpenStagebox](https://github.com/OpenMixerProject/OpenStagebox)
+- [AES50v2](https://github.com/DrEVILish/AES50v2)
