@@ -137,6 +137,8 @@ module top(
 
  // Shared 6-cycle Gray64 -> binary64 decoder serving BOTH REG_TICK_LO/HI and egress SFD REG_TX_TS_LO/HI
  reg [63:0] gdec_reg = 0, tick_hold = 0, tx_ts_hold = 0, tick_bin = 0, tx_ts_bin = 0;
+ wire [63:0] gdec_bin;
+ gray64_dec gdec(clk, gdec_reg, gdec_bin);
  reg [2:0]  gdec_step = 0;
  reg        gdec_is_tx = 0, tick_pend = 0, tx_ts_pend = 0;
  reg        tx_ts_valid = 0, tx_ts_port = 0;
@@ -523,23 +525,16 @@ module top(
     tx_ts_pend <= 1'b0;
     gdec_step  <= 3'd1;
    end
+  end else if (gdec_step == 3'd6) begin
+   if (gdec_is_tx) begin
+    tx_ts_bin   <= gdec_bin;
+    tx_ts_valid <= 1'b1;
+   end else begin
+    tick_bin    <= gdec_bin;
+   end
+   gdec_step <= 3'd0;
   end else begin
-   case (gdec_step)
-    3'd1: begin gdec_reg <= gdec_reg ^ (gdec_reg >> 1);  gdec_step <= 3'd2; end
-    3'd2: begin gdec_reg <= gdec_reg ^ (gdec_reg >> 2);  gdec_step <= 3'd3; end
-    3'd3: begin gdec_reg <= gdec_reg ^ (gdec_reg >> 4);  gdec_step <= 3'd4; end
-    3'd4: begin gdec_reg <= gdec_reg ^ (gdec_reg >> 8);  gdec_step <= 3'd5; end
-    3'd5: begin gdec_reg <= gdec_reg ^ (gdec_reg >> 16); gdec_step <= 3'd6; end
-    default: begin
-     if (gdec_is_tx) begin
-      tx_ts_bin   <= gdec_reg ^ (gdec_reg >> 32);
-      tx_ts_valid <= 1'b1;
-     end else begin
-      tick_bin    <= gdec_reg ^ (gdec_reg >> 32);
-     end
-     gdec_step <= 3'd0;
-    end
-   endcase
+   gdec_step <= gdec_step + 3'd1;
   end
  end
 

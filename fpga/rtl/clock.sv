@@ -329,6 +329,19 @@ module spi_port(
  end
 endmodule
 
+module gray64_dec(
+ input clk,
+ input [63:0] x,
+ output [63:0] y
+);
+ reg [63:0] g1 = 0, g2 = 0;
+ always @(posedge clk) begin
+  g1 <= x  ^ (x  >> 1)  ^ (x  >> 2)  ^ (x  >> 3);
+  g2 <= g1 ^ (g1 >> 4)  ^ (g1 >> 8)  ^ (g1 >> 12);
+ end
+ assign y = g2 ^ (g2 >> 16) ^ (g2 >> 32) ^ (g2 >> 48);
+endmodule
+
 module pads(
  input clk,
  input [2:0] pinrx,

@@ -1,4 +1,4 @@
 read_verilog build/aes50_gen.v rtl/pll.v
 read_verilog -sv -Irtl rtl/clock.sv rtl/audio.sv rtl/digital.sv rtl/tx.sv rtl/rx.sv rtl/aes67_tx.sv rtl/switch.sv rtl/aes50_wrap.sv rtl/top.sv
-synth_ecp5 -abc9 -nowidelut -top top -json build/top.json
+synth_ecp5 -abc9 -nowidelut -cmp2softlogic -top top -json build/top.json
 stat

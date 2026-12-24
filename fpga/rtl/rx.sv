@@ -392,6 +392,8 @@ module receiver(
  reg [47:0] dst = 0, src = 0;
  reg [15:0] ether = 0;
  reg [63:0] bin64 = 0;
+ wire [63:0] bin64_dec;
+ gray64_dec rx_gdec(clk, bin64, bin64_dec);
  reg tag = 0;
  reg frame_bank = 0;
 
@@ -499,14 +501,15 @@ module receiver(
                            && ({5'd0, length} >= (16'd14 + ip_len));
 
  // Playout time & shared ahead window datapath:
- // - SG (MATCH): 1-cycle sg_play -> calc_ahead -> sg_win_ok
+ // - SG (MATCH): 1-cycle (st - now) + 9-bit low-byte carry check -> sg_win_ok
  // - AES67 (A67_MATCH): pipelined across sub==4 (rtp_ts+lat), sub==5 (-a67_q, latch now), sub==6 (calc_ahead -> a67_win_ok)
  wire        in_a67_m   = (state == A67_MATCH);
- wire [31:0] sg_play    = st + {24'd0, stream_lat};
- wire [31:0] ahead_a    = in_a67_m ? a67_play_reg : sg_play;
+ wire [31:0] ahead_a    = in_a67_m ? a67_play_reg : st;
  wire [31:0] ahead_b    = in_a67_m ? a67_now_reg  : now;
  wire [31:0] calc_ahead = ahead_a - ahead_b;
- wire        sg_win_ok  = (calc_ahead[31:8] == 24'd0) && (calc_ahead[7:0] >= 8'd4) && (calc_ahead[7:0] <= (8'd254 - span[7:0]));
+ wire [8:0]  sg_lo      = {1'b0, calc_ahead[7:0]} + {1'b0, stream_lat};
+ wire        sg_hi_ok   = sg_lo[8] ? (&calc_ahead[31:8]) : (~|calc_ahead[31:8]);
+ wire        sg_win_ok  = sg_hi_ok && (sg_lo[7:0] >= 8'd4) && (sg_lo[7:0] <= (8'd254 - span[7:0]));
  wire        a67_win_ok = (calc_ahead[31:8] == 24'd0) && (calc_ahead[7:0] >= 8'd4) && (calc_ahead[7:0] <= 8'd206) && !ring_clearing;
 
  reg [10:0] base = 0;
@@ -728,15 +731,6 @@ module receiver(
     bin64 <= timestamp;
    end
    HEADER: begin
-    case (idx[5:0])
-     6'd0: bin64 <= bin64 ^ (bin64 >> 1);
-     6'd1: bin64 <= bin64 ^ (bin64 >> 2);
-     6'd2: bin64 <= bin64 ^ (bin64 >> 4);
-     6'd3: bin64 <= bin64 ^ (bin64 >> 8);
-     6'd4: bin64 <= bin64 ^ (bin64 >> 16);
-     6'd5: bin64 <= bin64 ^ (bin64 >> 32);
-     default: ;
-    endcase
     if (idx[5:0] < 6'd6) dst <= {dst[39:0], octet};
     else if (idx[5:0] < 6'd12) src <= {src[39:0], octet};
     else if (idx[5:0] == 6'd13 && ether[7:0] == 8'h81 && octet == 8'h00) tag <= 1'b1;
@@ -822,7 +816,7 @@ module receiver(
      end else if (!sg_win_ok) begin
       state <= REJECT;
      end else begin
-      base     <= sg_play[10:0];
+      base     <= st[10:0] + {3'd0, stream_lat};
       ch_idx   <= 0;
       addr     <= tag ? 11'd52 : 11'd48;
       copy     <= 1'b0;
@@ -831,7 +825,7 @@ module receiver(
       if (!fill_valid || scan == fill_stream) begin
        fill_valid  <= 1'b1;
        fill_stream <= scan;
-       fill_err    <= calc_ahead[15:0] - {8'd0, stream_lat};
+       fill_err    <= calc_ahead[15:0];
       end
       state <= SEEK;
      end
@@ -925,8 +919,8 @@ module receiver(
     if (idx == length - 11'd1) begin
      size[wr_ptr[2:0]]  <= {port, length};
      cbase[wr_ptr[2:0]] <= c_wr_base;
-     ts_lo[wr_ptr[2:0]] <= bin64[31:0];
-     ts_hi[wr_ptr[2:0]] <= bin64[63:32];
+     ts_lo[wr_ptr[2:0]] <= bin64_dec[31:0];
+     ts_hi[wr_ptr[2:0]] <= bin64_dec[63:32];
      wr_ptr             <= wr_ptr + 4'd1;
      c_wr_base          <= c_wr_base + {2'b00, length};
      state              <= FIN;
