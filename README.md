@@ -12,6 +12,23 @@ The code in the `main` branch has undergone at least 3 days of stability and fie
 
 Verified on the hardware revision equipped with Lattice ECP5 `LFE5U-25F`, GigaDevice `GD32F303`, and 2x `KSZ8081` Ethernet PHYs. Other hardware revisions are untested.
 
+### Interfaces & Mapping
+
+| Interface | Status | SoundGrid / AES67 | AES50 |
+| --- | :---: | --- | --- |
+| XLR In 1-32 | ✅ | In 1-32 | TX 1-32 |
+| XLR Out 1-16 | ✅ | Out 1-16 | RX 1-16 |
+| ADAT OUT 1 | ✅ | DSPro AES Out 1-8 / AES67 17-24 | RX 17-24 |
+| ADAT OUT 2 | ✅ | Silent | RX 25-32 |
+| AES/EBU OUT A / B | ✅ | DSPro Phones 1-4 / AES67 25-28 | Mirror RX 13-16 |
+| ULTRANET A / B | ✅ | Mirror Out 1-16 | RX 33-48 |
+| EtherCON A / B | ✅ | SG, AES67, LACP, LAG, Switch | 48 kHz + Aux |
+| Sync LEDs A / B | ✅ | Yellow, Red, Identify | Green, Red |
+| MUTE ALL | ✅ | Hold to mute all outputs | Hold to mute all outputs |
+| USB | ✅ | Bootloader, CDC console | Bootloader, CDC console |
+| MIDI IN / OUT | ❌ | - | - |
+| 44.1 / 96 kHz | ❌ | 48 kHz only | 48 kHz only |
+
 ## Layout
 
 - `fpga/`: ECP5 RTL, integrated testbench, and Yosys / `nextpnr-ecp5` / `ecppack` build script (`run.py`).
