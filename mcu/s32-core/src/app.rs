@@ -59,6 +59,9 @@ pub trait Board {
     fn set_mute(&mut self, state: MuteState);
     fn set_identify(&mut self, on: bool);
     fn feed_watchdog(&mut self);
+    fn mute_switch_active(&mut self) -> bool {
+        false
+    }
 
     fn flash_read_page(&mut self, _page_idx: u8, _offset: usize, _out: &mut [u8]) -> bool {
         false
@@ -1709,10 +1712,11 @@ impl S32App {
     }
 
     fn update_mute<F: FpgaPort, B: Board>(&mut self, now_ms: u32, fpga: &mut F, board: &mut B) {
+        let switch_muted = board.mute_switch_active();
         if !self.tri_capable {
             let clocked = self.node.is_clock_locked();
             let running = clocked && self.node.running_token() != 0;
-            let target = if running {
+            let target = if running && !switch_muted {
                 let since = *self.unmute_since.get_or_insert(now_ms);
                 if now_ms.wrapping_sub(since) >= UNMUTE_DELAY_MS {
                     MuteState::Running
@@ -1769,7 +1773,7 @@ impl S32App {
             }
         };
 
-        let stable_ok = pll_locked && !pll_unlock_sticky && !ring_clearing && !trial_attach && primary_ready;
+        let stable_ok = !switch_muted && pll_locked && !pll_unlock_sticky && !ring_clearing && !trial_attach && primary_ready;
         let target = if stable_ok {
             let since = *self.unmute_since.get_or_insert(now_ms);
             if now_ms.wrapping_sub(since) >= UNMUTE_DELAY_MS {

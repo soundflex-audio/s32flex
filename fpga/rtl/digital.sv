@@ -45,6 +45,60 @@ module aes_tx(
  end
 endmodule
 
+// 8-channel UltraNet (P16) TX at 24.576 MHz biphase-mark rate (phase[0] of 49.152 MHz PLL_OUT).
+// Carries top 22 audio bits plus 2-bit channel-pair ID in LSBs, V=1, U=0, and 384-subframe CS.
+module ultranet_tx(
+ input clk,
+ input [9:0] phase,
+ input [21:0] sample_in,
+ output p16_p,
+ output p16_m
+);
+ reg [8:0] frame_cnt = 9'd0;
+ reg [23:0] data_in = 24'd0;
+ reg [7:0] out_buf = 8'd0;
+ reg biphase = 1'b0;
+ reg parity = 1'b0;
+
+ wire [5:0] bc = phase[6:1];
+ wire [2:0] ch_idx = phase[9:7];
+ wire [8:0] next_frame = (frame_cnt == 9'd383) ? 9'd0 : (frame_cnt + 9'd1);
+ // Channel status matches OpenAudioFPGA ultranet_tx (byte 8 = 0xC0, byte 9 = 0xF3, rest 0).
+ wire cbit = (frame_cnt == 9'd64) || (frame_cnt == 9'd65) ||
+             (frame_cnt == 9'd72) || (frame_cnt == 9'd73) ||
+             (frame_cnt == 9'd74) || (frame_cnt == 9'd75) ||
+             (frame_cnt == 9'd78) || (frame_cnt == 9'd79);
+
+ always @(posedge clk) if (phase[0]) begin
+  if (out_buf[7]) biphase <= ~biphase;
+  parity <= (^data_in) ^ 1'b1 ^ cbit;
+
+  if (bc == 6'd3)
+   data_in <= {sample_in, ch_idx[2:1]};
+
+  if (bc == 6'd63) begin
+   frame_cnt <= next_frame;
+   out_buf <= (next_frame == 9'd0) ? 8'h9C : (frame_cnt[0] ? 8'h93 : 8'h96);
+  end else if (bc[2:0] == 3'd7) begin
+   case (bc[5:3])
+    3'd0: out_buf <= {1'b1, data_in[0],  1'b1, data_in[1],  1'b1, data_in[2],  1'b1, data_in[3]};
+    3'd1: out_buf <= {1'b1, data_in[4],  1'b1, data_in[5],  1'b1, data_in[6],  1'b1, data_in[7]};
+    3'd2: out_buf <= {1'b1, data_in[8],  1'b1, data_in[9],  1'b1, data_in[10], 1'b1, data_in[11]};
+    3'd3: out_buf <= {1'b1, data_in[12], 1'b1, data_in[13], 1'b1, data_in[14], 1'b1, data_in[15]};
+    3'd4: out_buf <= {1'b1, data_in[16], 1'b1, data_in[17], 1'b1, data_in[18], 1'b1, data_in[19]};
+    3'd5: out_buf <= {1'b1, data_in[20], 1'b1, data_in[21], 1'b1, data_in[22], 1'b1, data_in[23]};
+    3'd6: out_buf <= {1'b1, 1'b1,        1'b1, 1'b0,        1'b1, cbit,        1'b1, parity};
+    default: out_buf <= out_buf;
+   endcase
+  end else begin
+   out_buf <= {out_buf[6:0], 1'b0};
+  end
+ end
+
+ assign p16_p = biphase;
+ assign p16_m = ~biphase;
+endmodule
+
 module outputs(
  input clk,
  input [9:0] phase,
@@ -52,12 +106,22 @@ module outputs(
  input we,
  input [4:0] ch,
  input [23:0] sample,
+ input is_aes50,
+ input mute_aud,
+ input [21:0] a50_p16_a,
+ input [21:0] a50_p16_b,
+ output [2:0] p16_ch,
  output reg [1:0] da,
  output reg adat,
+ output reg adat2,
  output aes_a,
- output aes_b
+ output aes_b,
+ output p16_a_p,
+ output p16_a_m,
+ output p16_b_p,
+ output p16_b_m
 );
- initial begin da = 0; adat = 0; end
+ initial begin da = 0; adat = 0; adat2 = 0; end
  // Single-read-port registered 64x24 double-bank in 1 DP16KD (0 DPR16X4).
  (* ram_style = "block" *) reg [23:0] ram[0:63];
  reg [23:0] ram_q = 0;
@@ -66,42 +130,55 @@ module outputs(
 
  reg [23:0] lo = 0, hi = 0;
  reg [2:0] chan = 0, group_no = 0, sub = 0;
- reg [23:0] bits = 0;
+ reg [23:0] bits = 0, bits2 = 0;
  wire [7:0] bitno = phase[9:2];
+ assign p16_ch = phase[9:7];
 
- reg [23:0] r_left = 0, r_right = 0, r_adat = 0, r_aes_a = 0, r_aes_b = 0;
+ reg [23:0] r_left = 0, r_right = 0, r_adat2 = 0, r_aes_a = 0, r_aes_b = 0;
+ reg [21:0] r_p16_a = 0, r_p16_b = 0;
  wire       wrap_bank    = (phase[9:2] == 8'hff) || (phase[9:2] == 8'hfe);
  wire       r_bank_next  = wrap_bank ? bank : ~bank;
  wire [2:0] next_da_slot = (phase[6:2] == 5'd31) ? (phase[9:7] + 3'd1) : phase[9:7];
  wire       next_aes_sub = ~phase[9];
- wire [4:0] adat_r_ch    = (bitno < 8'd16) ? 5'd16 : {2'b10, chan + 3'd1};
+ wire [2:0] adat_ch_sel  = (bitno < 8'd16) ? 3'd0 : (chan + 3'd1);
+ wire [4:0] adat_r_ch    = {2'b10, adat_ch_sel};
+ wire [4:0] adat2_r_ch   = {2'b11, adat_ch_sel};
+ wire [2:0] aes_group    = is_aes50 ? 3'b011 : 3'b110;
+ wire       aes_slot     = (phase[8:3] == 6'd63);
+ wire       p16_slot     = (phase[6:2] == 5'd0);
 
- // 4-phase registered BRAM read schedule (1-cycle latency: addr on slot k -> data latched on slot k+1)
+ // 4-phase registered BRAM read schedule (1-cycle latency: addr on slot k -> data latched on slot k+1).
+ // Idle cycles on slot 0/1 fetch P16 mirror (0..15) and idle cycles on slot 2 fetch ADAT2 (24..31).
  reg [5:0] ram_raddr;
  always @* begin
   case (phase[1:0])
-   2'd0:    ram_raddr = {r_bank_next, 2'b00, next_da_slot};
-   2'd1:    ram_raddr = {r_bank_next, 2'b01, next_da_slot};
-   2'd2:    ram_raddr = {r_bank_next, 3'b110, (phase[2] ? 1'b1 : 1'b0), next_aes_sub};
+   2'd0:    ram_raddr = p16_slot ? {~bank, 2'b00, p16_ch} : {r_bank_next, 2'b00, next_da_slot};
+   2'd1:    ram_raddr = p16_slot ? {~bank, 2'b01, p16_ch} : {r_bank_next, 2'b01, next_da_slot};
+   2'd2:    ram_raddr = aes_slot ? {r_bank_next, aes_group, (phase[2] ? 1'b1 : 1'b0), next_aes_sub}
+                                 : {~bank, adat2_r_ch};
    default: ram_raddr = {~bank, adat_r_ch};
   endcase
  end
 
  aes_tx a(clk, phase, r_aes_a, aes_a);
  aes_tx b(clk, phase, r_aes_b, aes_b);
+ ultranet_tx p16a(clk, phase, (mute_aud ? 22'd0 : (is_aes50 ? a50_p16_a : r_p16_a)), p16_a_p, p16_a_m);
+ ultranet_tx p16b(clk, phase, (mute_aud ? 22'd0 : (is_aes50 ? a50_p16_b : r_p16_b)), p16_b_p, p16_b_m);
 
  always @(posedge clk) begin
   if (we) ram[{bank, ch}] <= sample;
   ram_q <= ram[ram_raddr];
 
   case (phase[1:0])
-   2'd0: r_adat  <= ram_q;
-   2'd1: r_left  <= ram_q;
-   2'd2: r_right <= ram_q;
+   2'd0: ;
+   2'd1: if (p16_slot) r_p16_a <= ram_q[23:2]; else r_left  <= ram_q;
+   2'd2: if (p16_slot) r_p16_b <= ram_q[23:2]; else r_right <= ram_q;
    2'd3: begin
-    if (phase[8:3] == 6'd63) begin
+    if (aes_slot) begin
      if (!phase[2]) r_aes_a <= ram_q;
      else           r_aes_b <= ram_q;
+    end else begin
+     r_adat2 <= ram_q;
     end
    end
   endcase
@@ -116,25 +193,34 @@ module outputs(
     lo <= lo << 1;
     hi <= hi << 1;
    end
-   // ADAT1_TX carries RX 16..23 (DSPro AES/EBU OUT 1..8)
+   // ADAT1_TX carries physical 16..23; ADAT2_TX carries physical 24..31 in AES50 mode, else 0.
    if (bitno < 8'd16) begin
     chan <= 0; group_no <= 0; sub <= 0;
-    if (bitno == 8'd10 || bitno == 8'd15) adat <= ~adat;
-    bits <= ram_q; // ram_q holds adat_r_ch fetched on phase[1:0]==3
+    if (bitno == 8'd10 || bitno == 8'd15) begin
+     adat  <= ~adat;
+     adat2 <= is_aes50 ? ~adat2 : 1'b0;
+    end
+    if (!is_aes50) adat2 <= 1'b0;
+    bits  <= ram_q;   // ram_q holds adat_r_ch fetched on phase[1:0]==3
+    bits2 <= r_adat2;
    end else if (sub == 3'd4) begin
-    adat <= ~adat;
-    sub  <= 0;
+    adat  <= ~adat;
+    adat2 <= is_aes50 ? ~adat2 : 1'b0;
+    sub   <= 0;
     if (group_no == 3'd5) begin
      group_no <= 0;
      chan     <= chan + 3'd1;
      bits     <= ram_q;
+     bits2    <= r_adat2;
     end else begin
      group_no <= group_no + 3'd1;
     end
    end else begin
-    adat <= adat ^ bits[23];
-    bits <= bits << 1;
-    sub  <= sub + 3'd1;
+    adat  <= adat ^ bits[23];
+    adat2 <= is_aes50 ? (adat2 ^ bits2[23]) : 1'b0;
+    bits  <= bits << 1;
+    bits2 <= bits2 << 1;
+    sub   <= sub + 3'd1;
    end
   end
  end
