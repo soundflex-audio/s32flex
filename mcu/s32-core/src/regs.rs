@@ -56,6 +56,7 @@ pub const REG_CAP_ID: u16 = 0x004A;
 pub const REG_SMART_BCAST: u16 = 0x004B;
 pub const REG_GAIN_EXEC: u16 = 0x004C;
 pub const REG_AES67_TX_SH: u16 = 0x004D;
+pub const REG_PORT_ACT: u16 = 0x004E;
 
 pub const REG_AES67_SRC_IP: u16 = 0x0050;
 pub const REG_AES67_TX_CFG: u16 = 0x0051;

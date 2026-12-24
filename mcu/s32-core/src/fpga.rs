@@ -306,6 +306,10 @@ pub trait FpgaPort {
     fn read_aes50_counters(&mut self) -> (u16, u16, u16, u16) {
         (0, 0, 0, 0)
     }
+
+    fn read_port_activity(&mut self) -> (u16, u16) {
+        (0, 0)
+    }
 }
 
 /// 100 MHz oversampled SPI transport.
@@ -1012,5 +1016,13 @@ impl<B: SpiBus> FpgaPort for RegFpga<B> {
             (err & 0xFFFF) as u16,
             (err >> 16) as u16,
         )
+    }
+
+    fn read_port_activity(&mut self) -> (u16, u16) {
+        if !self.tri_capable {
+            return (0, 0);
+        }
+        let v = self.bus.read32(REG_PORT_ACT);
+        (v as u16, (v >> 16) as u16)
     }
 }

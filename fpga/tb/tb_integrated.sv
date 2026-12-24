@@ -1639,9 +1639,52 @@ module tb_integrated;
             (sg_st_after - sg_st_before), d_ts1, d_ts2);
   end
 
+  // TEST 26: REG_PORT_ACT (0x004E) per-port ETH frame activity counter & AES50 masking
+  begin : test26_port_act
+   reg [31:0] act0, act1, act2, act3;
+   reg [15:0] da, db;
+   // Isolate A and B (no loopback) and enable ETH TX/RX on both ports
+   loop_ab = 1'b0;
+   spi_w32(REG_CTRL, 32'h00F8);
+   spi_w32(REG_TRI_CTRL, 32'd0);
+   #2000;
+   spi_r32(REG_PORT_ACT, act0);
+
+   // Inject one frame on Port A only
+   inject_good_frame(1'b0, 64);
+   #2000;
+   spi_r32(REG_PORT_ACT, act1);
+   da = act1[15:0] - act0[15:0];
+   db = act1[31:16] - act0[31:16];
+   check(da >= 16'd1 && db == 16'd0,
+         "TEST 26: Port A activity increments act_a only");
+
+   // Inject one frame on Port B only
+   inject_good_frame(1'b1, 64);
+   #2000;
+   spi_r32(REG_PORT_ACT, act2);
+   da = act2[15:0] - act1[15:0];
+   db = act2[31:16] - act1[31:16];
+   check(da == 16'd0 && db >= 16'd1,
+         "TEST 26: Port B activity increments act_b only");
+
+   // Mask Port B as AES50-owned and verify Port B traffic does not increment act_b
+   spi_w32(REG_TRI_CTRL, (32'd1 << 10) | (32'd1 << 2)); // aes50_port=B, aes50_en=1
+   #2000;
+   inject_good_frame(1'b1, 64);
+   #2000;
+   spi_r32(REG_PORT_ACT, act3);
+   da = act3[15:0] - act2[15:0];
+   db = act3[31:16] - act2[31:16];
+   check(da == 16'd0 && db == 16'd0,
+         "TEST 26: AES50-owned Port B masked from REG_PORT_ACT");
+   spi_w32(REG_TRI_CTRL, 32'd0);
+   $display("PASS [26] REG_PORT_ACT per-port counters and AES50 masking verified");
+  end
+
   if (errors == 0) begin
    $display("ALL 9 INTEGRATED FPGA TESTS PASSED");
-   $display("ALL 25 TRI-PROTOCOL + LEGACY + REGRESSION + STRESS FPGA TESTS PASSED");
+   $display("ALL 26 TRI-PROTOCOL + LEGACY + REGRESSION + STRESS FPGA TESTS PASSED");
   end else begin
    $display("INTEGRATED FPGA TESTS FAILED: %0d errors", errors);
    $fatal(1);

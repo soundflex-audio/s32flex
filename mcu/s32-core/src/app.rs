@@ -13,6 +13,7 @@ use crate::fpga::{
 use crate::gain::{self, GainCurve, UNITY_Q420};
 use crate::identity::DsproS32;
 use crate::lag::{self, LagSupervisor};
+use crate::leds::{LedInput, StatusLeds};
 use crate::net::{NetRxEvent, NetStack};
 use crate::phantom::{PhantomRamp, DEFAULT_PER_SLOT, DEFAULT_SLOT_MS};
 use crate::preamp::{self, PREAMP_PHANTOM};
@@ -306,6 +307,11 @@ pub struct S32App {
     dig_mute: bool,
     reboot_at_ms: Option<u32>,
     last_rx_len: u16,
+    leds: StatusLeds,
+    identify_on: bool,
+    pll_fault_until_ms: Option<u32>,
+    last_a50_fresh_ok: bool,
+    last_pll_locked: bool,
     pub stats: Stats,
 }
 
@@ -356,6 +362,11 @@ impl S32App {
             dig_mute: true,
             reboot_at_ms: None,
             last_rx_len: 0,
+            leds: StatusLeds::new(),
+            identify_on: false,
+            pll_fault_until_ms: None,
+            last_a50_fresh_ok: false,
+            last_pll_locked: true,
             stats: Stats {
                 rx_frames: 0,
                 tx_frames: 0,
@@ -390,6 +401,31 @@ impl S32App {
     }
     pub fn mute_state(&self) -> MuteState {
         self.mute
+    }
+    pub fn poll_status_leds<F: FpgaPort>(&mut self, now_ms: u32, fpga: &mut F) -> u32 {
+        let fault_hold = if let Some(until) = self.pll_fault_until_ms {
+            if until.wrapping_sub(now_ms) < 0x8000_0000 {
+                true
+            } else {
+                self.pll_fault_until_ms = None;
+                false
+            }
+        } else {
+            false
+        };
+        let (act_a, act_b) = fpga.read_port_activity();
+        self.leds.update(
+            now_ms,
+            LedInput {
+                role: self.smart_port.role(),
+                links: self.last_links,
+                a50_fresh_ok: self.last_a50_fresh_ok,
+                global_fault: self.tri_capable && (!self.last_pll_locked || fault_hold),
+                identify: self.identify_on,
+                act_a,
+                act_b,
+            },
+        )
     }
     pub fn last_rx(&self) -> &[u8] {
         &self.rx_buf[..usize::from(self.last_rx_len).min(MAX_FRAME)]
@@ -1013,6 +1049,7 @@ impl S32App {
         // 7. Preamp / 48V / synchronized gain compensation
         self.apply_controls(now_ms, now_tick, fpga, board);
         if let Some(on) = self.backend.identify.take() {
+            self.identify_on = on;
             board.set_identify(on);
         }
 
@@ -1698,6 +1735,11 @@ impl S32App {
         let pll_locked = (stat & SMART_PLL_LOCKED) != 0;
         let pll_unlock_sticky = (bcast & BCAST_PLL_UNLOCK_STICKY) != 0;
         let ring_clearing = (stat & SMART_RING_CLEARING) != 0;
+        self.last_pll_locked = pll_locked;
+        self.last_a50_fresh_ok = (bcast & BCAST_A50_FRESH_OK) != 0;
+        if !pll_locked || pll_unlock_sticky {
+            self.pll_fault_until_ms = Some(now_ms.wrapping_add(500));
+        }
         let role = self.smart_port.role();
         let trial_attach = matches!(role, EffectivePortRole::Aes50 { trial: true, .. });
 
