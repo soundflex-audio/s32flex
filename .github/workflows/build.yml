@@ -1,0 +1,149 @@
+name: Build & Package
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OSS_CAD_SUITE_TAG: "2026-12-13"
+  OSS_CAD_SUITE_DATE: "20261213"
+  FPGA_MAX_BYTES: "582000"
+  MCU_MAX_BYTES: "253952" # 248 KiB (bootloader blocks 4..0x7F)
+
+jobs:
+  build:
+    name: Build FPGA & MCU zip
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache oss-cad-suite
+        id: oss-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/oss-cad-suite
+          key: oss-cad-suite-linux-x64-${{ env.OSS_CAD_SUITE_DATE }}
+
+      - name: Install oss-cad-suite
+        if: steps.oss-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          URL="https://github.com/YosysHQ/oss-cad-suite-build/releases/download/${OSS_CAD_SUITE_TAG}/oss-cad-suite-linux-x64-${OSS_CAD_SUITE_DATE}.tgz"
+          curl -fsSL "$URL" -o "${RUNNER_TEMP}/oss-cad-suite.tgz"
+          tar -xzf "${RUNNER_TEMP}/oss-cad-suite.tgz" -C "${RUNNER_TEMP}"
+          rm -f "${RUNNER_TEMP}/oss-cad-suite.tgz"
+
+      - name: Add oss-cad-suite to PATH
+        run: |
+          echo "${RUNNER_TEMP}/oss-cad-suite/bin" >> "$GITHUB_PATH"
+          "${RUNNER_TEMP}/oss-cad-suite/bin/yosys" -V
+          "${RUNNER_TEMP}/oss-cad-suite/bin/nextpnr-ecp5" --version | head -n 1
+          "${RUNNER_TEMP}/oss-cad-suite/bin/iverilog" -V | head -n 1
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7m-none-eabi
+          components: llvm-tools
+
+      - name: Cache Cargo registry & build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            mcu/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('mcu/Cargo.lock', 'mcu/Cargo.toml', 'mcu/**/Cargo.toml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Run MCU host tests
+        run: cargo test --manifest-path mcu/Cargo.toml -p s32-core
+
+      - name: Build MCU firmware (release)
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path mcu/Cargo.toml -p s32-fw --target thumbv7m-none-eabi --release
+          OBJCOPY="$(find "$(rustc --print sysroot)" -name llvm-objcopy -type f | head -n 1)"
+          if [ -z "$OBJCOPY" ]; then
+            echo "ERROR: llvm-objcopy not found in rustc sysroot" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          "$OBJCOPY" -O binary mcu/target/thumbv7m-none-eabi/release/s32-fw dist/s32-fw.bin
+
+      - name: Run FPGA simulation, synthesis, PnR, and bitstream pack
+        run: python3 -B fpga/run.py all
+
+      - name: Verify sizes and package flashable zip
+        id: pkg
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp fpga/build/top.bit dist/top.bit
+          cp fpga/build/summary.txt dist/summary.txt
+
+          FPGA_SIZE=$(stat -c%s dist/top.bit)
+          MCU_SIZE=$(stat -c%s dist/s32-fw.bin)
+          echo "top.bit: ${FPGA_SIZE} / ${FPGA_MAX_BYTES} bytes"
+          echo "s32-fw.bin: ${MCU_SIZE} / ${MCU_MAX_BYTES} bytes"
+
+          if [ "$FPGA_SIZE" -gt "$FPGA_MAX_BYTES" ]; then
+            echo "ERROR: top.bit exceeds ${FPGA_MAX_BYTES} bytes" >&2
+            exit 1
+          fi
+          if [ "$MCU_SIZE" -gt "$MCU_MAX_BYTES" ]; then
+            echo "ERROR: s32-fw.bin exceeds ${MCU_MAX_BYTES} bytes" >&2
+            exit 1
+          fi
+
+          SAFE_REF=$(echo "${GITHUB_REF_NAME}" | tr '/:' '--')
+          ZIP_NAME="s32flex-${SAFE_REF}.zip"
+          (
+            cd dist
+            sha256sum top.bit s32-fw.bin > SHA256SUMS
+            zip -q -9 "../${ZIP_NAME}" top.bit s32-fw.bin summary.txt SHA256SUMS
+          )
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          ls -lh "${ZIP_NAME}"
+          cat dist/SHA256SUMS
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.zip_name }}
+          path: ${{ steps.pkg.outputs.zip_name }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download packaged zip
+        uses: actions/download-artifact@v4
+        with:
+          pattern: s32flex-*.zip
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: s32flex-*.zip
+          generate_release_notes: true
