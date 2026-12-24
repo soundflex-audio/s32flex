@@ -2,10 +2,10 @@ name: Build & Package
 
 on:
   push:
-    branches: [main]
+    branches: [dev, main]
     tags: ["v*"]
   pull_request:
-    branches: [main]
+    branches: [dev, main]
   workflow_dispatch:
 
 permissions:
@@ -19,7 +19,7 @@ env:
   OSS_CAD_SUITE_TAG: "2026-12-13"
   OSS_CAD_SUITE_DATE: "20261213"
   FPGA_MAX_BYTES: "582000"
-  MCU_MAX_BYTES: "253952" # 248 KiB (bootloader blocks 4..0x7F)
+  MCU_MAX_BYTES: "249856" # 244 KiB (reserves 4 KiB dual-page config at 0x0803F000)
 
 jobs:
   build:
@@ -29,6 +29,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Cache oss-cad-suite
         id: oss-cache
@@ -49,6 +51,7 @@ jobs:
       - name: Add oss-cad-suite to PATH
         run: |
           echo "${RUNNER_TEMP}/oss-cad-suite/bin" >> "$GITHUB_PATH"
+          "${RUNNER_TEMP}/oss-cad-suite/bin/ghdl" --version | head -n 1
           "${RUNNER_TEMP}/oss-cad-suite/bin/yosys" -V
           "${RUNNER_TEMP}/oss-cad-suite/bin/nextpnr-ecp5" --version | head -n 1
           "${RUNNER_TEMP}/oss-cad-suite/bin/iverilog" -V | head -n 1
