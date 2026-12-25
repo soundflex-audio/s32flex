@@ -99,6 +99,55 @@ module ultranet_tx(
  assign p16_m = ~biphase;
 endmodule
 
+// DL32: eight stereo 24-bit I2S DAC links (ch 0..15) in parallel with S32 TDM8.
+// audio.sv writes ch 0..15 during phase 527..767. Snapshot right words at phase 511
+// (before overwrite) and left words at phase 1023 so L/R share the same sample frame.
+module dl32_dac(
+ input clk,
+ input [9:0] phase,
+ input mute,
+ input we,
+ input [4:0] ch,
+ input [23:0] sample,
+ output mclk,
+ output bclk,
+ output lrck,
+ output reg [7:0] sd
+);
+ assign mclk = phase[1]; // 12.288 MHz (256 fs)
+ assign bclk = phase[3]; // 3.072 MHz (64 fs)
+ assign lrck = phase[9]; // 48 kHz (L=0, R=1)
+
+ reg [23:0] words[0:15], shift[0:7];
+ integer lane;
+ initial begin
+  sd = 0;
+  for (lane = 0; lane < 16; lane = lane + 1) words[lane] = 0;
+  for (lane = 0; lane < 8; lane = lane + 1) shift[lane] = 0;
+ end
+ always @(posedge clk) begin
+  if (mute) begin
+   for (lane = 0; lane < 16; lane = lane + 1) words[lane] <= 0;
+   for (lane = 0; lane < 8; lane = lane + 1) shift[lane] <= 0;
+  end else if (we && !ch[4]) begin
+   words[ch[3:0]] <= sample;
+  end
+  // Update serial data on BCLK falling edges (&phase[3:0]). Standard I2S:
+  // 1 BCLK dummy 0 after each LRCK edge, then 24-bit MSB-first, then 7 zero tail bits.
+  if (&phase[3:0]) begin
+   for (lane = 0; lane < 8; lane = lane + 1) begin
+    sd[lane] <= (mute || &phase[8:0]) ? 1'b0 : shift[lane][23];
+    if (!mute) begin
+     if (&phase[8:0])
+      shift[lane] <= phase[9] ? words[2*lane] : words[2*lane+1];
+     else
+      shift[lane] <= {shift[lane][22:0], 1'b0};
+    end
+   end
+  end
+ end
+endmodule
+
 module outputs(
  input clk,
  input [9:0] phase,

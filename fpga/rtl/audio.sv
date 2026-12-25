@@ -107,6 +107,7 @@ module engine(
  input play_is_pcm,
  input is_aes50,
  input dig_mute,
+ input in_mute,
  input [31:0] play_float,
  input play_ok,
  input gain_toggle,
@@ -164,7 +165,7 @@ module engine(
  end
 
  (* async_reg="true" *) reg [2:0] gs = 0, ss = 0, ab0 = 0, ab1 = 0;
- (* async_reg="true" *) reg [1:0] mute_s = 0, pcm_s = 0;
+ (* async_reg="true" *) reg [1:0] mute_s = 0, in_mute_s = 0, pcm_s = 0;
  reg window = 0, warmed = 0;
  reg pend_b0 = 0, pend_b1 = 0;
  reg commit_b0 = 0, commit_b1 = 0;
@@ -179,6 +180,7 @@ module engine(
  reg [8:0]  saved_scale = 0;
 
  wire mute_aud    = mute_s[1];
+ wire in_mute_aud = in_mute_s[1];
  assign mute_aud_out = mute_aud;
  wire play_pcm    = pcm_s[1];
  wire use_float   = id[5] && !play_pcm;
@@ -264,8 +266,9 @@ module engine(
   ss     <= {ss[1:0], snap_req};
   ab0    <= {ab0[1:0], arm_b0_req};
   ab1    <= {ab1[1:0], arm_b1_req};
-  mute_s <= {mute_s[0], dig_mute};
-  pcm_s  <= {pcm_s[0], play_is_pcm};
+  mute_s    <= {mute_s[0], dig_mute};
+  in_mute_s <= {in_mute_s[0], in_mute};
+  pcm_s     <= {pcm_s[0], play_is_pcm};
 
   if (gs[1] != gs[2]) begin
    g_st         <= G_WAIT_GOAL;
@@ -318,7 +321,7 @@ module engine(
   end
   if (slot == 4'd1 && id < 6'd32) begin
    coeff  <= next_gain;
-   sample <= (warmed && active) ? src : 24'd0;
+   sample <= (warmed && active && !in_mute_aud) ? src : 24'd0;
   end else if (slot == 4'd1 && (is_aes50 || id < 6'd60)) begin
    sample   <= play_float[23:0];
    fade[ch] <= scale;

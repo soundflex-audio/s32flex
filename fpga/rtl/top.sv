@@ -27,6 +27,10 @@ module top(
  output DA_DATA0,
  output DA_DATA1,
  output DA_nRESET,
+ output DL_MCLK,
+ output DL_BCLK,
+ output DL_LRCK,
+ output [7:0] DL_DATA,
  output P16_A_TXP,
  output P16_A_TXM,
  output P16_B_TXP,
@@ -167,7 +171,7 @@ module top(
  reg        aes50_en = 0, aes67_tx_en = 0, switch_fwd_en = 0, clk_src_aes50 = 0;
  reg [1:0]  aes50_sys_mode = 2'd0;
  reg        ip_ctrl_rx_en = 0, aes50_clk_rx_en = 0, aes50_port = 0;
- reg        dig_mute = 0, pll_aux_inv = 0;
+ reg        dig_mute = 0, in_mute = 0, pll_aux_inv = 0;
  reg        a50a_probe_clk_en = 0, a50b_probe_clk_en = 0, a50_probe_pair = 0;
  reg        sg_rx_mask_a = 0, sg_rx_mask_b = 0;
 
@@ -372,7 +376,7 @@ module top(
 
  engine audio(
   PLL_OUT, clk, phase, {AD_DATA3, AD_DATA2, AD_DATA1, AD_DATA0}, phys_sample, enable[1],
-  (primary_proto != 2'd0), is_aes50, dig_mute,
+  (primary_proto != 2'd0), is_aes50, dig_mute, in_mute,
   played[31:0], play_valid && enable[1],
   greq, gain_staged, gain_index, goal, delta,
   arm_b0_req, exec_t0, arm_b1_req, exec_t1,
@@ -386,6 +390,10 @@ module top(
   is_aes50, mute_aud || !enable[1], p16_played_a[21:0], p16_played_b[21:0], p16_rd_ch,
   {DA_DATA1, DA_DATA0}, ADAT1_TX, ADAT2_TX, AES3_A_TXP, AES3_B_TXP,
   P16_A_TXP, P16_A_TXM, P16_B_TXP, P16_B_TXM
+ );
+ dl32_dac dl_dac(
+  PLL_OUT, phase, mute_aud || !enable[1], out_we, ch, rendered,
+  DL_MCLK, DL_BCLK, DL_LRCK, DL_DATA
  );
  assign AES3_A_TXM = ~AES3_A_TXP;
  assign AES3_B_TXM = ~AES3_B_TXP;
@@ -758,6 +766,7 @@ module top(
     a50_probe_pair    <= wd[16];
     sg_rx_mask_a      <= wd[17];
     sg_rx_mask_b      <= wd[18];
+    in_mute           <= wd[19];
    end
    REG_AES67_TX_SH:      aes67_tx_sh <= wd[7:0];
    REG_AES67_SRC_IP:     aes67_src_ip <= wd;
@@ -818,8 +827,8 @@ module top(
 
   case (rd_addr[3:0])
    4'h0: rd_g2 <= {
-    13'd0,
-    sg_rx_mask_b, sg_rx_mask_a, a50_probe_pair, a50b_probe_clk_en, a50a_probe_clk_en,
+    12'd0,
+    in_mute, sg_rx_mask_b, sg_rx_mask_a, a50_probe_pair, a50b_probe_clk_en, a50a_probe_clk_en,
     pll_aux_inv, 1'b0, dig_mute, aes50_port, aes50_clk_rx_en, ip_ctrl_rx_en,
     aes50_sys_mode, clk_src_aes50, switch_fwd_en, aes67_tx_en, aes50_en, primary_proto
    };

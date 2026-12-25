@@ -62,6 +62,8 @@ module tb_aes50_loop;
  wire da_mclk, da_bclk, da_fsync, da_nrst;
  reg  [3:0] ad_data = 0;
  wire da_data0, da_data1;
+ wire dl_mclk, dl_bclk, dl_lrck;
+ wire [7:0] dl_data;
  wire p16_ap, p16_am, p16_bp, p16_bm;
  wire aes_ap, aes_am, aes_bp, aes_bm, adat1, adat2;
  wire phy_rst_n, phy_mdc;
@@ -126,6 +128,7 @@ module tb_aes50_loop;
   .AD_nRESET(ad_nrst),
   .DA_MCLK(da_mclk), .DA_BCLK(da_bclk), .DA_FSYNC(da_fsync),
   .DA_DATA0(da_data0), .DA_DATA1(da_data1), .DA_nRESET(da_nrst),
+  .DL_MCLK(dl_mclk), .DL_BCLK(dl_bclk), .DL_LRCK(dl_lrck), .DL_DATA(dl_data),
   .P16_A_TXP(p16_ap), .P16_A_TXM(p16_am), .P16_B_TXP(p16_bp), .P16_B_TXM(p16_bm),
   .AES3_A_TXP(aes_ap), .AES3_A_TXM(aes_am), .AES3_B_TXP(aes_bp), .AES3_B_TXM(aes_bm),
   .ADAT1_TX(adat1), .ADAT2_TX(adat2),
@@ -658,7 +661,8 @@ module tb_aes50_loop;
    reg [21:0] p16a_ch[0:7], p16b_ch[0:7];
    reg [1:0]  p16a_pair[0:7], p16b_pair[0:7];
    reg [23:0] aesa_l, aesa_r, aesb_l, aesb_r;
-   integer    ok_a1, ok_a2, ok_p16a, ok_p16b, ok_aesa, ok_aesb, bad_comp, bad_par, bad_vu;
+   reg [23:0] dl_l[0:7], dl_r[0:7];
+   integer    ok_a1, ok_a2, ok_p16a, ok_p16b, ok_aesa, ok_aesb, bad_comp, bad_par, bad_vu, dl_pad_err, dl_mute_nz;
    integer    c, bit_i, sub_i, grp_i, hc_i;
    reg        prev_b, cur_b, ebit, in_f, found;
    reg [15:0] asr;
@@ -870,9 +874,46 @@ module tb_aes50_loop;
           "A50-5: P16_B decoded channel matches exact AES50 RX 40..47 top 22 bits");
    end
 
-   // 4) dig_mute zeroes P16_A/B and ADAT2 wire audio immediately in AES50 mode
+   // 4) Decode DL32 8-lane I2S DAC (AES50 RX ch 0..15) and verify same-frame L/R alignment
+   dl_pad_err = 0;
+   for (c = 0; c < 8; c = c + 1) begin dl_l[c] = 0; dl_r[c] = 0; end
+   @(negedge dl_lrck);
+   for (bit_i = 0; bit_i < 32; bit_i = bit_i + 1) begin
+    @(posedge dl_bclk);
+    if (bit_i == 0 || bit_i >= 25) begin
+     if (dl_data !== 8'd0) dl_pad_err = dl_pad_err + 1;
+    end else begin
+     for (c = 0; c < 8; c = c + 1) dl_l[c] = {dl_l[c][22:0], dl_data[c]};
+    end
+   end
+   @(posedge dl_lrck);
+   for (bit_i = 0; bit_i < 32; bit_i = bit_i + 1) begin
+    @(posedge dl_bclk);
+    if (bit_i == 0 || bit_i >= 25) begin
+     if (dl_data !== 8'd0) dl_pad_err = dl_pad_err + 1;
+    end else begin
+     for (c = 0; c < 8; c = c + 1) dl_r[c] = {dl_r[c][22:0], dl_data[c]};
+    end
+   end
+   check(dl_pad_err == 0, "A50-5: DL32 8-lane I2S framing (1-BCLK delay, 7-bit zero tail) valid");
+   for (c = 0; c < 8; c = c + 1) begin
+    check((dl_l[c] % ((24'h100 + (c * 2)) << 4)) == 24'd0 &&
+          (dl_r[c] % ((24'h100 + (c * 2) + 1) << 4)) == 24'd0 &&
+          (dl_l[c] / ((24'h100 + (c * 2)) << 4)) >= 24'd64 &&
+          (dl_l[c] / ((24'h100 + (c * 2)) << 4)) == (dl_r[c] / ((24'h100 + (c * 2) + 1) << 4)),
+          "A50-5: DL32 I2S lane L/R matches exact AES50 RX ch 0..15 identity on same sample frame");
+   end
+
+   // 5) dig_mute zeroes P16_A/B, ADAT2, and DL32 I2S wire audio immediately in AES50 mode
    spi_w32(REG_TRI_CTRL, (32'd1 << 11) | (32'd1 << 10) | (32'd1 << 5) | (32'd1 << 2) | 32'd2);
    #100000;
+   dl_mute_nz = 0;
+   @(negedge dl_lrck);
+   for (bit_i = 0; bit_i < 64; bit_i = bit_i + 1) begin
+    @(posedge dl_bclk);
+    if (dl_data !== 8'd0) dl_mute_nz = dl_mute_nz + 1;
+   end
+   check(dl_mute_nz == 0, "A50-5: dig_mute zeroes all 8 DL32 I2S DAC lanes");
    bsr = 8'd0; prev_b = p16_ap; found = 1'b0;
    for (bit_i = 0; bit_i < 40000 && !found; bit_i = bit_i + 1) begin
     @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);

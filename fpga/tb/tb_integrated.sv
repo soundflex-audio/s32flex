@@ -60,6 +60,8 @@ module tb_integrated;
  wire da_mclk, da_bclk, da_fsync, da_nrst;
  reg  [3:0] ad_data = 0;
  wire da_data0, da_data1;
+ wire dl_mclk, dl_bclk, dl_lrck;
+ wire [7:0] dl_data;
  wire p16_ap, p16_am, p16_bp, p16_bm;
  wire aes_ap, aes_am, aes_bp, aes_bm, adat1, adat2;
  wire phy_rst_n, phy_mdc;
@@ -93,6 +95,7 @@ module tb_integrated;
   .AD_nRESET(ad_nrst),
   .DA_MCLK(da_mclk), .DA_BCLK(da_bclk), .DA_FSYNC(da_fsync),
   .DA_DATA0(da_data0), .DA_DATA1(da_data1), .DA_nRESET(da_nrst),
+  .DL_MCLK(dl_mclk), .DL_BCLK(dl_bclk), .DL_LRCK(dl_lrck), .DL_DATA(dl_data),
   .P16_A_TXP(p16_ap), .P16_A_TXM(p16_am), .P16_B_TXP(p16_bp), .P16_B_TXM(p16_bm),
   .AES3_A_TXP(aes_ap), .AES3_A_TXM(aes_am), .AES3_B_TXP(aes_bp), .AES3_B_TXM(aes_bm),
   .ADAT1_TX(adat1), .ADAT2_TX(adat2),
@@ -980,7 +983,15 @@ module tb_integrated;
   spi_r32(REG_METER_BASE + 64, r);
   spi_r32(REG_METER_BASE + 0, r2);
   check(r == 32'd0 && r2 > 32'd0, "dig_mute zeroes output ch24 while keeping input ch0 meter live");
-  $display("PASS [14] AES67 TX/RX 28-ch clamp, atomic shadow commit, and dig_mute verified");
+  // Test in_mute (MUTE ALL) zeroes input ch0 meter alongside dig_mute
+  spi_w32(REG_TRI_CTRL, (32'd1 << 19) | (32'd1 << 11) | (32'd1 << 3) | 32'd1); // in_mute=1, dig_mute=1
+  #100000;
+  spi_w32(REG_METER_CTRL, 32'd1); #45000;
+  spi_w32(REG_METER_CTRL, 32'd1); #45000;
+  spi_r32(REG_METER_BASE + 64, r);
+  spi_r32(REG_METER_BASE + 0, r2);
+  check(r == 32'd0 && r2 == 32'd0, "in_mute zeroes input ch0 meter alongside dig_mute");
+  $display("PASS [14] AES67 TX/RX 28-ch clamp, atomic shadow commit, dig_mute, and in_mute verified");
 
   // TEST 15: AES50 Port B forward/reverse cutover + pll_aux_inv & pll_unlock_sticky
   spi_w32(REG_TRI_CTRL, (32'd1 << 10) | (32'd1 << 2) | 32'd2); // primary=AES50, aes50_en=1, aes50_port=B
@@ -1685,12 +1696,15 @@ module tb_integrated;
   // TEST 27: SG/AES67 UltraNet P16 A/B mirror (ch 0..15), CS bytes 8/9, ADAT2=0, and dig_mute
   begin : test27_p16_sg_mirror
    reg [21:0] p16a_ch[0:7], p16b_ch[0:7];
+   reg [23:0] dl_l[0:7], dl_r[0:7], tdm_ch[0:15];
    reg [7:0]  cs_bytes[0:10];
    reg [7:0]  bsr;
    reg [27:0] word28;
    reg        prev_b, cur_b, ebit, found, adat2_nz;
-   integer    bit_i, hc_i, c, f_i, bad_comp, bad_par, bad_vu, ok_a, ok_b;
+   integer    bit_i, hc_i, c, f_i, t_c, t_b, bad_comp, bad_par, bad_vu, ok_a, ok_b, dl_pad_err, dl_eq_err, dl_mute_nz;
 
+   // Restore hardware invariant cycles[9:0] == phase (broken by TEST 2's direct cycles poke)
+   dut.media.cycles = {dut.media.cycles[63:10], dut.media.phase};
    // Configure AES67 TX->RX loopback on Port A -> B for 2 streams (ch 0..7 & ch 8..15)
    // Stream 0: 239.69.0.1 -> RX slot 0 (base=0, count=8)
    // Stream 1: 239.69.0.2 -> RX slot 1 (base=8, count=8)
@@ -1796,9 +1810,61 @@ module tb_integrated;
          p16b_ch[0] > p16a_ch[7] && p16b_ch[7] > p16b_ch[0],
          "TEST 27: P16_B mirrors output ch 8..15 (> P16_A[7]) and increasing");
 
-   // Assert dig_mute=1 and verify P16_A decodes strictly 0
+   // Decode 1 full sample frame concurrently on S32 TDM8 (DA_DATA0/1) and DL32 8-lane I2S (DL_DATA[0..7])
+   dl_pad_err = 0; dl_eq_err = 0;
+   for (c = 0; c < 8; c = c + 1) begin dl_l[c] = 0; dl_r[c] = 0; end
+   for (c = 0; c < 16; c = c + 1) tdm_ch[c] = 0;
+   @(negedge dl_lrck);
+   fork
+    begin : cap_tdm8
+     for (t_c = 0; t_c < 8; t_c = t_c + 1) begin
+      for (t_b = 0; t_b < 32; t_b = t_b + 1) begin
+       @(posedge da_bclk);
+       if (t_b < 24) begin
+        tdm_ch[t_c]     = {tdm_ch[t_c][22:0],     da_data0};
+        tdm_ch[t_c + 8] = {tdm_ch[t_c + 8][22:0], da_data1};
+       end
+      end
+     end
+    end
+    begin : cap_dl32_i2s
+     for (bit_i = 0; bit_i < 32; bit_i = bit_i + 1) begin
+      @(posedge dl_bclk);
+      if (bit_i == 0 || bit_i >= 25) begin
+       if (dl_data !== 8'd0) dl_pad_err = dl_pad_err + 1;
+      end else begin
+       for (c = 0; c < 8; c = c + 1) dl_l[c] = {dl_l[c][22:0], dl_data[c]};
+      end
+     end
+     @(posedge dl_lrck);
+     for (bit_i = 0; bit_i < 32; bit_i = bit_i + 1) begin
+      @(posedge dl_bclk);
+      if (bit_i == 0 || bit_i >= 25) begin
+       if (dl_data !== 8'd0) dl_pad_err = dl_pad_err + 1;
+      end else begin
+       for (c = 0; c < 8; c = c + 1) dl_r[c] = {dl_r[c][22:0], dl_data[c]};
+      end
+     end
+    end
+   join
+   for (c = 0; c < 8; c = c + 1) begin
+    if (dl_l[c] !== tdm_ch[2 * c] || dl_r[c] !== tdm_ch[2 * c + 1]) dl_eq_err = dl_eq_err + 1;
+   end
+   check(dl_pad_err == 0 && dl_eq_err == 0 &&
+         tdm_ch[0] > 24'h010000 && tdm_ch[7] > tdm_ch[0] &&
+         tdm_ch[8] > 24'h010000 && tdm_ch[15] > tdm_ch[8],
+         "TEST 27: DL32 8-lane I2S DAC matches S32 TDM8 bit-for-bit on all 16 ch (same frame)");
+
+   // Assert dig_mute=1 and verify P16_A and DL32 I2S decode strictly 0
    spi_w32(REG_TRI_CTRL, (32'd1 << 11) | (32'd1 << 3) | 32'd1);
    #100000;
+   dl_mute_nz = 0;
+   @(negedge dl_lrck);
+   for (bit_i = 0; bit_i < 64; bit_i = bit_i + 1) begin
+    @(posedge dl_bclk);
+    if (dl_data !== 8'd0) dl_mute_nz = dl_mute_nz + 1;
+   end
+   check(dl_mute_nz == 0, "TEST 27: dig_mute zeroes all 8 DL32 I2S DAC lanes");
    bsr = 8'd0; prev_b = p16_ap; found = 1'b0;
    for (bit_i = 0; bit_i < 40000 && !found; bit_i = bit_i + 1) begin
     @(negedge pll_out); while (dut.phase[0] != 1'b0) @(negedge pll_out);
