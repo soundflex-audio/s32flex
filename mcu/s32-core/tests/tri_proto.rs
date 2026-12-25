@@ -2583,24 +2583,29 @@ fn mute_all_button_forces_muted_and_dig_mute_until_release_delay() {
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.mute_state(), MuteState::Running);
     assert_eq!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
+    assert_eq!(fpga.tri_ctrl & TRI_IN_MUTE, 0);
 
-    // Holding PB11 immediately enters MuteState::Muted and asserts TRI_DIG_MUTE.
+    // Holding PB11 immediately enters MuteState::Muted and asserts both TRI_DIG_MUTE and TRI_IN_MUTE.
     board.mute_btn = true;
     board.ms = 660;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.mute_state(), MuteState::Muted);
     assert_ne!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
+    assert_ne!(fpga.tri_ctrl & TRI_IN_MUTE, 0);
 
-    // Releasing PB11 holds mute for UNMUTE_DELAY_MS (500 ms) before restoring Running.
+    // Releasing PB11 holds both output and input mute for UNMUTE_DELAY_MS (500 ms) before restoring Running.
     board.mute_btn = false;
     board.ms = 670;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.mute_state(), MuteState::Muted);
+    assert_ne!(fpga.tri_ctrl & TRI_IN_MUTE, 0);
     board.ms = 1169;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.mute_state(), MuteState::Muted);
+    assert_ne!(fpga.tri_ctrl & TRI_IN_MUTE, 0);
     board.ms = 1170;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.mute_state(), MuteState::Running);
     assert_eq!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
+    assert_eq!(fpga.tri_ctrl & TRI_IN_MUTE, 0);
 }

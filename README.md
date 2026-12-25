@@ -1,6 +1,6 @@
 # S32flex
 
-Open-source SoundGrid FPGA and MCU firmware for the Behringer S32 stagebox. Run SoundGrid, AES67 and AES50 on the same device!
+Open-source SoundGrid FPGA and MCU firmware for the Behringer S32 and Midas DL32 stageboxes. Run SoundGrid, AES67 and AES50 on the same device!
 
 ## Important: Under Development
 
@@ -24,7 +24,7 @@ Verified on the hardware revision equipped with Lattice ECP5 `LFE5U-25F`, GigaDe
 | ULTRANET A / B | ✅ | Mirror Out 1-16 | RX 33-48 |
 | EtherCON A / B | ✅ | SG, AES67, LACP, LAG, Switch | 48 kHz + Aux |
 | Sync LEDs A / B | ✅ | Yellow, Red, Identify | Green, Red |
-| MUTE ALL | ✅ | Hold to mute all outputs | Hold to mute all outputs |
+| MUTE ALL | ✅ | Hold to mute inputs and outputs | Hold to mute inputs and outputs |
 | USB | ✅ | Bootloader, CDC console | Bootloader, CDC console |
 | MIDI IN / OUT | ❌ | - | - |
 | 44.1 / 96 kHz | ❌ | 48 kHz only | 48 kHz only |

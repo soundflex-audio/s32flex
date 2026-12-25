@@ -298,6 +298,8 @@ pub fn converters_init() {
     ];
     for (port, cs, data) in SEQ {
         write_aux_device(port, cs, data);
+        // Satisfy PCM1690 t_MHH (>= 100 ns CS high between consecutive frames) even if inlined.
+        cortex_m::asm::delay(240);
     }
 }
 

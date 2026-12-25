@@ -308,6 +308,7 @@ pub struct S32App {
     unmute_since: Option<u32>,
     mute: MuteState,
     dig_mute: bool,
+    in_mute: bool,
     reboot_at_ms: Option<u32>,
     last_rx_len: u16,
     leds: StatusLeds,
@@ -363,6 +364,7 @@ impl S32App {
             unmute_since: None,
             mute: MuteState::MutedNoClock,
             dig_mute: true,
+            in_mute: false,
             reboot_at_ms: None,
             last_rx_len: 0,
             leds: StatusLeds::new(),
@@ -470,6 +472,7 @@ impl S32App {
         self.images_valid = false;
         self.mute = MuteState::MutedNoClock;
         self.dig_mute = true;
+        self.in_mute = false;
         board.set_mute(self.mute);
         self.unmute_since = None;
         self.pending_gain = [None; PREAMP_CHANNELS];
@@ -683,6 +686,9 @@ impl S32App {
         if self.dig_mute || matches!(role, EffectivePortRole::Aes50 { trial: true, .. }) {
             w |= TRI_DIG_MUTE;
         }
+        if self.in_mute {
+            w |= TRI_IN_MUTE;
+        }
         if role.sg_rx_masked(Port::A) {
             w |= TRI_SG_RX_MASK_A;
         }
@@ -747,6 +753,9 @@ impl S32App {
         }
         if self.dig_mute || matches!(self.smart_port.role(), EffectivePortRole::Aes50 { trial: true, .. }) {
             w |= TRI_DIG_MUTE;
+        }
+        if self.in_mute {
+            w |= TRI_IN_MUTE;
         }
         if w != self.tri_ctrl_cache {
             self.tri_ctrl_cache = w;
@@ -1791,8 +1800,10 @@ impl S32App {
         };
 
         let want_dig_mute = target != MuteState::Running;
-        if want_dig_mute != self.dig_mute {
+        let want_in_mute = switch_muted || (self.in_mute && target != MuteState::Running);
+        if want_dig_mute != self.dig_mute || want_in_mute != self.in_mute {
             self.dig_mute = want_dig_mute;
+            self.in_mute = want_in_mute;
             self.write_tri_ctrl(fpga, false);
         }
         if target != self.mute {
