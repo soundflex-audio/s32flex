@@ -108,25 +108,26 @@ module top(
  reg load_req = 0;
  reg [63:0] load_tick = 0;
  reg [31:0] load_val = 0;
+ reg        rate_dbl = 0, rate_44k1 = 0;
  wire [9:0]  phase;
  wire [31:0] local_st, phys_sample, now, phys_now;
- wire        tick, beat, st_jam;
+ wire        tick, beat, st_jam, dbl_aud, r44_aud;
  wire [63:0] gray64;
 
  media_time media(
-  PLL_OUT, clk, load_req, load_tick, load_val,
-  phase, local_st, phys_sample, now, phys_now, tick, beat, st_jam, gray64
+  PLL_OUT, clk, rate_dbl, rate_44k1, load_req, load_tick, load_val,
+  phase, local_st, phys_sample, now, phys_now, tick, beat, st_jam, gray64, dbl_aud, r44_aud
  );
 
- // TDM8 converter clocks (MCLK = BCLK = 12.288 MHz, FSYNC = 48 kHz 1 BCLK before ch0 MSB)
- assign AD_BCLK = phase[1];
- assign AD_MCLK = phase[1];
- assign DA_BCLK = phase[1];
- assign DA_MCLK = phase[1];
+ // TDM8 converter clocks (MCLK = BCLK = 256*Fs: 12.288/11.2896 MHz 1x, 24.576/22.5792 MHz 2x)
+ assign AD_BCLK = dbl_aud ? phase[0] : phase[1];
+ assign AD_MCLK = dbl_aud ? phase[0] : phase[1];
+ assign DA_BCLK = dbl_aud ? phase[0] : phase[1];
+ assign DA_MCLK = dbl_aud ? phase[0] : phase[1];
  reg fs = 0;
  always @(posedge PLL_OUT) begin
-  if (phase == 10'd1019) fs <= 1'b1;
-  if (phase == 10'd507)  fs <= 1'b0;
+  if (dbl_aud ? (phase == 10'd509) : (phase == 10'd1019)) fs <= 1'b1;
+  if (dbl_aud ? (phase == 10'd253) : (phase == 10'd507))  fs <= 1'b0;
  end
  assign AD_FSYNC = fs;
  assign DA_FSYNC = fs;
@@ -375,7 +376,7 @@ module top(
  wire pending_b1_stat = (arm_b1_req != ab1_ack_s[1]) || pb1_s[1];
 
  engine audio(
-  PLL_OUT, clk, phase, {AD_DATA3, AD_DATA2, AD_DATA1, AD_DATA0}, phys_sample, enable[1],
+  PLL_OUT, clk, phase, dbl_aud, {AD_DATA3, AD_DATA2, AD_DATA1, AD_DATA0}, phys_sample, enable[1],
   (primary_proto != 2'd0), is_aes50, dig_mute, in_mute,
   played[31:0], play_valid && enable[1],
   greq, gain_staged, gain_index, goal, delta,
@@ -386,13 +387,13 @@ module top(
  );
 
  outputs back(
-  PLL_OUT, phase, phys_sample[0], out_we, ch, rendered,
+  PLL_OUT, phase, dbl_aud, r44_aud, phys_sample[0], out_we, ch, rendered,
   is_aes50, mute_aud || !enable[1], p16_played_a[21:0], p16_played_b[21:0], p16_rd_ch,
   {DA_DATA1, DA_DATA0}, ADAT1_TX, ADAT2_TX, AES3_A_TXP, AES3_B_TXP,
   P16_A_TXP, P16_A_TXM, P16_B_TXP, P16_B_TXM
  );
  dl32_dac dl_dac(
-  PLL_OUT, phase, mute_aud || !enable[1], out_we, ch, rendered,
+  PLL_OUT, phase, dbl_aud, mute_aud || !enable[1], out_we, ch, rendered,
   DL_MCLK, DL_BCLK, DL_LRCK, DL_DATA
  );
  assign AES3_A_TXM = ~AES3_A_TXP;
@@ -549,7 +550,7 @@ module top(
  wire tx_cfg_wr = wr && (wr_addr[14:7] == 8'h02); // 0x0100..0x017F
  tx_port #(.PORT(0)) porta(
   clk, port_a_eth_tx_ok, st_jam, now, phys_now[5:0], active_token, active_bank, swap_pulse, mac,
-  tick, beat, ctrl[0], ctrl[1], ctrl[2], trans_state, trans_value,
+  tick, beat, ctrl[0], ctrl[1], ctrl[2], rate_dbl, rate_44k1, trans_state, trans_value,
   tx_cfg_wr, wr_addr[6:0], wd,
   hist_addr_a, (tdm_slot_d == 2'd0), hist_q,
   sending && !tx_link && !tx_started, tx_bytes, tx_patch_en, tx_patch_off, ia, cb, finish_a, sfd_a,
@@ -558,7 +559,7 @@ module top(
  );
  tx_port #(.PORT(1)) portb(
   clk, port_b_eth_tx_ok, st_jam, now, phys_now[5:0], active_token, active_bank, swap_pulse, mac,
-  tick, beat, ctrl[0], ctrl[1], ctrl[2], trans_state, trans_value,
+  tick, beat, ctrl[0], ctrl[1], ctrl[2], rate_dbl, rate_44k1, trans_state, trans_value,
   tx_cfg_wr, wr_addr[6:0], wd,
   hist_addr_b, (tdm_slot_d == 2'd1), hist_q,
   sending &&  tx_link && !tx_started, tx_bytes, tx_patch_en, tx_patch_off, ib, cb, finish_b, sfd_b,
@@ -649,11 +650,13 @@ module top(
   endcase
  end
 
- // AES50 wrapper (A/B 2:1 port mux + Aux UART bridge + 45/78 clock monitors, reads shared hist_ram via TDM slot 3)
+ // AES50 wrapper (48 kHz only: gated off when rate_dbl || rate_44k1)
+ wire non_48k = rate_dbl || rate_44k1;
  aes50_wrap aes50(
   clk, PLL_OUT, phase, now, phys_now[5:0],
-  primary_proto, aes50_en, aes50_port, aes50_sys_mode,
-  clk_src_aes50, aes50_clk_rx_en, a50a_probe_clk_en, a50b_probe_clk_en, a50_probe_pair,
+  primary_proto, aes50_en && !non_48k, aes50_port, aes50_sys_mode,
+  clk_src_aes50 && !non_48k, aes50_clk_rx_en && !non_48k,
+  a50a_probe_clk_en && !non_48k, a50b_probe_clk_en && !non_48k, a50_probe_pair,
   eth_seen_a, eth_seen_b, pll_lock_n, clk_active_aes50, ring_clearing,
   port_a_idle48, port_b_idle48,
   (arb_a == ARB_IDLE), (arb_b == ARB_IDLE),
@@ -721,7 +724,10 @@ module top(
    REG_CTRL:         ctrl <= wd[7:0];
    REG_MAC_HI:       mac[47:16] <= wd;
    REG_MAC_LO:       mac[15:0]  <= wd[15:0];
-   REG_NCO_STEP:     if (wd >= NCO_STEP_MIN && wd <= NCO_STEP_MAX) begin step <= wd; nreq <= ~nreq; end
+   REG_NCO_STEP:     if ((wd >= NCO_STEP_MIN && wd <= NCO_STEP_MAX) ||
+                         (wd >= NCO_STEP_44K1_MIN && wd <= NCO_STEP_44K1_MAX)) begin
+                      step <= wd; nreq <= ~nreq;
+                     end
    REG_ST_LOAD_TLO:  load_tick[31:0]  <= wd;
    REG_ST_LOAD_THI:  load_tick[63:32] <= wd;
    REG_ST_LOAD_VAL:  begin load_val <= wd; load_req <= ~load_req; end
@@ -751,22 +757,44 @@ module top(
    REG_PHY_MDIO:     phy_ctrl <= wd[3:0];
    REG_TRI_CTRL:     begin
     primary_proto     <= (wd[1:0] == 2'd3) ? 2'd0 : wd[1:0];
-    aes50_en          <= wd[2];
     aes67_tx_en       <= wd[3];
     switch_fwd_en     <= wd[4];
-    clk_src_aes50     <= wd[5];
     aes50_sys_mode    <= wd[7] ? 2'b00 : wd[7:6];
     ip_ctrl_rx_en     <= wd[8];
-    aes50_clk_rx_en   <= wd[9];
     if (!aes50_active && !cutover_busy) aes50_port <= wd[10];
     dig_mute          <= wd[11];
     pll_aux_inv       <= wd[13];
-    a50a_probe_clk_en <= wd[14];
-    a50b_probe_clk_en <= wd[15];
     a50_probe_pair    <= wd[16];
     sg_rx_mask_a      <= wd[17];
     sg_rx_mask_b      <= wd[18];
     in_mute           <= wd[19];
+    // Hardware 48 kHz <-> AES50 mutual interlock:
+    // - While AES50 is active/cutting over, rate stays locked to 48 kHz.
+    // - Whenever non-48 kHz is selected (or active), AES50 enable/clock/probe bits are forced 0
+    //   so porta/portb_aes50_owned and eff_switch_fwd_en never falsely block Ethernet.
+    if (aes50_active || cutover_busy) begin
+     aes50_en          <= wd[2];
+     clk_src_aes50     <= wd[5];
+     aes50_clk_rx_en   <= wd[9];
+     a50a_probe_clk_en <= wd[14];
+     a50b_probe_clk_en <= wd[15];
+    end else if (wd[20] || wd[21]) begin
+     rate_dbl          <= wd[20];
+     rate_44k1         <= wd[21];
+     aes50_en          <= 1'b0;
+     clk_src_aes50     <= 1'b0;
+     aes50_clk_rx_en   <= 1'b0;
+     a50a_probe_clk_en <= 1'b0;
+     a50b_probe_clk_en <= 1'b0;
+    end else begin
+     rate_dbl          <= 1'b0;
+     rate_44k1         <= 1'b0;
+     aes50_en          <= wd[2];
+     clk_src_aes50     <= wd[5];
+     aes50_clk_rx_en   <= wd[9];
+     a50a_probe_clk_en <= wd[14];
+     a50b_probe_clk_en <= wd[15];
+    end
    end
    REG_AES67_TX_SH:      aes67_tx_sh <= wd[7:0];
    REG_AES67_SRC_IP:     aes67_src_ip <= wd;
@@ -827,7 +855,8 @@ module top(
 
   case (rd_addr[3:0])
    4'h0: rd_g2 <= {
-    12'd0,
+    10'd0,
+    rate_44k1, rate_dbl,
     in_mute, sg_rx_mask_b, sg_rx_mask_a, a50_probe_pair, a50b_probe_clk_en, a50a_probe_clk_en,
     pll_aux_inv, 1'b0, dig_mute, aes50_port, aes50_clk_rx_en, ip_ctrl_rx_en,
     aes50_sys_mode, clk_src_aes50, switch_fwd_en, aes67_tx_en, aes50_en, primary_proto

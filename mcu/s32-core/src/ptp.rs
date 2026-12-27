@@ -20,8 +20,10 @@ const MSG_FOLLOW_UP: u8 = 0x8;
 const MSG_DELAY_RESP: u8 = 0x9;
 const MSG_ANNOUNCE: u8 = 0xB;
 
-const NS_NUM: u64 = 15_625;
-const NS_DEN: u64 = 768;
+const NS_NUM_48K: u64 = 15_625;
+const NS_DEN_48K: u64 = 768;
+const NS_NUM_44K1: u64 = 78_125;
+const NS_DEN_44K1: u64 = 3_528;
 
 const MASTER_ANNOUNCE_MS: u32 = 1_000;
 const MASTER_SYNC_MS: u32 = 250;
@@ -137,6 +139,7 @@ pub struct PtpEngine {
     base_tick: u64,
     base_ns: u64,
     rem: u32,
+    sample_rate_hz: u32,
     epoch_offset_ns: i64,
 
     // Slave E2E state
@@ -175,6 +178,7 @@ impl PtpEngine {
             base_tick: 0,
             base_ns: 0,
             rem: 0,
+            sample_rate_hz: 48_000,
             epoch_offset_ns: 0,
             pending_sync: None,
             t3_seq: None,
@@ -292,46 +296,69 @@ impl PtpEngine {
         }
     }
 
-    /// Advance exact tick-to-nanosecond accumulator (`delta_ticks * 15625 / 768` with remainder).
+    pub fn set_sample_rate(&mut self, hz: u32) {
+        let rate = match hz {
+            44_100 | 48_000 | 88_200 | 96_000 => hz,
+            _ => 48_000,
+        };
+        if self.sample_rate_hz != rate {
+            self.sample_rate_hz = rate;
+            self.rem = 0;
+            self.locked_samples = 0;
+        }
+    }
+
+    const fn ns_ratio(&self) -> (u64, u64) {
+        if matches!(self.sample_rate_hz, 44_100 | 88_200) {
+            (NS_NUM_44K1, NS_DEN_44K1)
+        } else {
+            (NS_NUM_48K, NS_DEN_48K)
+        }
+    }
+
+    /// Advance exact tick-to-nanosecond accumulator with remainder for 49.152 or 45.1584 MHz `PLL_OUT`.
     pub fn advance_tick(&mut self, tick: u64) -> u64 {
         let delta = tick.wrapping_sub(self.base_tick);
         if delta > (1u64 << 63) {
             self.base_tick = tick;
             return self.base_ns;
         }
-        let num = u128::from(delta) * u128::from(NS_NUM) + u128::from(self.rem);
-        self.base_ns = self.base_ns.wrapping_add((num / u128::from(NS_DEN)) as u64);
-        self.rem = (num % u128::from(NS_DEN)) as u32;
+        let (ns_num, ns_den) = self.ns_ratio();
+        let num = u128::from(delta) * u128::from(ns_num) + u128::from(self.rem);
+        self.base_ns = self.base_ns.wrapping_add((num / u128::from(ns_den)) as u64);
+        self.rem = (num % u128::from(ns_den)) as u32;
         self.base_tick = tick;
         self.base_ns
     }
 
     /// Convert an arbitrary nearby tick (past or future) to local PTP nanoseconds.
     pub fn ptp_ns_at(&self, tick: u64) -> i64 {
+        let (ns_num, ns_den) = self.ns_ratio();
         let local_ns = if tick >= self.base_tick {
             let d = tick - self.base_tick;
-            let num = u128::from(d) * u128::from(NS_NUM) + u128::from(self.rem);
-            self.base_ns.wrapping_add((num / u128::from(NS_DEN)) as u64)
+            let num = u128::from(d) * u128::from(ns_num) + u128::from(self.rem);
+            self.base_ns.wrapping_add((num / u128::from(ns_den)) as u64)
         } else {
             let back = self.base_tick - tick;
-            let num = u128::from(back) * u128::from(NS_NUM);
-            let sub_ns = ((num + u128::from(NS_DEN - 1).saturating_sub(u128::from(self.rem)))
-                / u128::from(NS_DEN)) as u64;
+            let num = u128::from(back) * u128::from(ns_num);
+            let sub_ns = ((num + u128::from(ns_den - 1).saturating_sub(u128::from(self.rem)))
+                / u128::from(ns_den)) as u64;
             self.base_ns.saturating_sub(sub_ns)
         };
         (local_ns as i64).wrapping_add(self.epoch_offset_ns)
     }
 
-    /// Compute 48 kHz RTP timestamp (`floor(ptp_ns * 3 / 62500)` mod 2^32) at `tick`.
-    /// Adds +2/3 ns rounding compensation for the integer-ns truncation in `ptp_ns_at`.
+    /// Compute RTP timestamp at `self.sample_rate_hz` (`floor(ptp_ns * rate / 1e9)` mod 2^32).
     pub fn rtp_ts_at(&self, tick: u64) -> u32 {
         let ns = self.ptp_ns_at(tick) as u64;
-        ((u128::from(ns) * 3 + 2) / 62_500) as u32
+        let rate = u128::from(self.sample_rate_hz);
+        ((u128::from(ns) * rate + (rate * 2 / 3)) / 1_000_000_000) as u32
     }
 
     /// Compute `REG_AES67_TX_PTP_OFF` = `rtp_ts(tick) - phys_sample(tick)`.
     pub fn tx_ptp_offset(&self, tick: u64) -> u32 {
-        let phys_sample = (tick >> 10) as u32;
+        let shift = if self.sample_rate_hz >= 88_200 { 9 } else { 10 };
+        let phys_sample = (tick >> shift) as u32;
         self.rtp_ts_at(tick).wrapping_sub(phys_sample)
     }
 
@@ -683,8 +710,9 @@ impl PtpEngine {
         } else {
             self.locked_samples = 0;
         }
-        // Convert ns offset to 49.152 MHz ticks: err_ticks = offset_ns * 768 / 15625.
-        let err_ticks = (i128::from(offset_ns) * i128::from(NS_DEN) / i128::from(NS_NUM)) as i64;
+        // Convert ns offset to PLL_OUT ticks using active rate family ratio.
+        let (ns_num, ns_den) = self.ns_ratio();
+        let err_ticks = (i128::from(offset_ns) * i128::from(ns_den) / i128::from(ns_num)) as i64;
         PtpOutcome::PhaseErrorTicks(err_ticks)
     }
 }

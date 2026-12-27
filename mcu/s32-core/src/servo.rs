@@ -1,25 +1,24 @@
 //! Closed-loop `PLL_OUT` phase servo and `Internal` / `SoE` hand-over state machine.
 //! Uses `beacon.sample_time` against 64-bit SFD ticks (immune to software master jitter/loss).
 
-use crate::regs::NCO_STEP_NOMINAL;
+use crate::regs::{NCO_STEP_44K1, NCO_STEP_NOMINAL};
 
 pub const STEPS_PER_PPM_Q16: i64 = NCO_STEP_NOMINAL as i64 * 65_536 / 1_000_000;
 pub const MAX_PULL_PPM: i64 = 120;
 const MAX_PULL_Q16: i64 = MAX_PULL_PPM * STEPS_PER_PPM_Q16;
 pub const RAMP_Q16_PER_100MS: i64 = NCO_STEP_NOMINAL as i64 * 65_536 * 5 / 100_000_000;
 
-const TICKS_PER_SAMPLE: i64 = 1024;
-pub const OUTLIER_TICKS: i64 = 98_304;
+pub const TICKS_PER_SAMPLE_1X: i64 = 1024;
+pub const TICKS_PER_SAMPLE_2X: i64 = 512;
+const OUTLIER_SAMPLES: i64 = 96;
+pub const OUTLIER_TICKS: i64 = OUTLIER_SAMPLES * TICKS_PER_SAMPLE_1X;
 pub const OUTLIER_REJAM: u8 = 5;
 const MAX_PHASE_TICKS: i64 = 1 << 24;
 const LOCK_COUNT: u16 = 20;
-const LOCK_TICKS: i64 = TICKS_PER_SAMPLE / 2;
 const ACQUIRE_MAX_WINDOWS: u16 = 80;
-const UNLOCK_TICKS: i64 = 32 * TICKS_PER_SAMPLE;
 
 pub const FILL_DEADBAND_SAMPLES: i32 = 2;
 pub const FILL_TRIM_TICKS: i64 = 16;
-pub const MAX_SETPOINT_TICKS: i64 = 64 * TICKS_PER_SAMPLE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gains {
@@ -52,7 +51,10 @@ pub enum BeaconOutcome {
 #[derive(Clone, Debug)]
 pub struct ClockServo {
     mode: ServoMode,
+    ticks_per_sample: i64,
     nominal_q16: i64,
+    max_pull_q16: i64,
+    ramp_q16: i64,
     freq_q16: i64,
     out_q16: i64,
     reference: Option<(u64, i64)>,
@@ -73,7 +75,10 @@ impl ClockServo {
     pub const fn new() -> Self {
         Self {
             mode: ServoMode::Internal,
+            ticks_per_sample: TICKS_PER_SAMPLE_1X,
             nominal_q16: (NCO_STEP_NOMINAL as i64) << 16,
+            max_pull_q16: MAX_PULL_Q16,
+            ramp_q16: RAMP_Q16_PER_100MS,
             freq_q16: 0,
             out_q16: 0,
             reference: None,
@@ -101,7 +106,45 @@ impl ClockServo {
 
     pub fn set_nominal(&mut self, step: u32) {
         self.nominal_q16 = i64::from(step) << 16;
+        let steps_per_ppm = i64::from(step) * 65_536 / 1_000_000;
+        self.max_pull_q16 = MAX_PULL_PPM * steps_per_ppm;
+        self.ramp_q16 = i64::from(step) * 65_536 * 5 / 100_000_000;
     }
+
+    /// Reconfigure nominal NCO step and sample-period tick scaling for 44.1 / 48 / 88.2 / 96 kHz.
+    pub fn set_sample_rate(&mut self, hz: u32) {
+        let (nom, tps) = match hz {
+            44_100 => (NCO_STEP_44K1, TICKS_PER_SAMPLE_1X),
+            88_200 => (NCO_STEP_44K1, TICKS_PER_SAMPLE_2X),
+            96_000 => (NCO_STEP_NOMINAL, TICKS_PER_SAMPLE_2X),
+            _ => (NCO_STEP_NOMINAL, TICKS_PER_SAMPLE_1X),
+        };
+        let nom_q16 = i64::from(nom) << 16;
+        if self.nominal_q16 == nom_q16 && self.ticks_per_sample == tps {
+            return;
+        }
+        self.set_nominal(nom);
+        self.ticks_per_sample = tps;
+        self.freq_q16 = 0;
+        self.out_q16 = 0;
+        self.reference = None;
+        self.setpoint = 0;
+        self.lock_count = 0;
+        self.acq_windows = 0;
+        self.outlier_run = 0;
+        self.accepted = 0;
+        self.win_min = i64::MAX;
+        self.win_count = 0;
+        if matches!(self.mode, ServoMode::Track | ServoMode::Holdover) {
+            self.mode = ServoMode::Acquire;
+        }
+    }
+
+    const fn outlier_ticks(&self) -> i64 { OUTLIER_SAMPLES * self.ticks_per_sample }
+    const fn max_phase_ticks(&self) -> i64 { MAX_PHASE_TICKS * self.ticks_per_sample / TICKS_PER_SAMPLE_1X }
+    const fn lock_ticks(&self) -> i64 { self.ticks_per_sample / 2 }
+    const fn unlock_ticks(&self) -> i64 { 32 * self.ticks_per_sample }
+    const fn max_setpoint_ticks(&self) -> i64 { 64 * self.ticks_per_sample }
 
     pub fn enter_internal(&mut self) {
         self.mode = ServoMode::Internal;
@@ -136,7 +179,7 @@ impl ClockServo {
             return None;
         }
         let before = self.step();
-        let delta = self.out_q16.clamp(-RAMP_Q16_PER_100MS, RAMP_Q16_PER_100MS);
+        let delta = self.out_q16.clamp(-self.ramp_q16, self.ramp_q16);
         self.out_q16 -= delta;
         self.freq_q16 = self.out_q16;
         let after = self.step();
@@ -147,10 +190,11 @@ impl ClockServo {
         if self.mode != ServoMode::Track {
             return;
         }
+        let lim = self.max_setpoint_ticks();
         if fill_error_samples > FILL_DEADBAND_SAMPLES {
-            self.setpoint = (self.setpoint + FILL_TRIM_TICKS).min(MAX_SETPOINT_TICKS);
+            self.setpoint = (self.setpoint + FILL_TRIM_TICKS).min(lim);
         } else if fill_error_samples < -FILL_DEADBAND_SAMPLES {
-            self.setpoint = (self.setpoint - FILL_TRIM_TICKS).max(-MAX_SETPOINT_TICKS);
+            self.setpoint = (self.setpoint - FILL_TRIM_TICKS).max(-lim);
         }
     }
 
@@ -181,14 +225,14 @@ impl ClockServo {
         }
         self.s_ext += i64::from(d);
         self.last_st = master_st;
-        let raw = arrival_tick.wrapping_sub(t0) as i64 - (self.s_ext - s0) * TICKS_PER_SAMPLE;
+        let raw = arrival_tick.wrapping_sub(t0) as i64 - (self.s_ext - s0) * self.ticks_per_sample;
         let e = raw - self.setpoint;
 
         let jump = e - self.last_err;
-        if e.abs() > MAX_PHASE_TICKS || jump.abs() > OUTLIER_TICKS {
+        if e.abs() > self.max_phase_ticks() || jump.abs() > self.outlier_ticks() {
             self.outliers = self.outliers.wrapping_add(1);
             self.outlier_run += 1;
-            if self.outlier_run >= OUTLIER_REJAM || e.abs() > MAX_PHASE_TICKS {
+            if self.outlier_run >= OUTLIER_REJAM || e.abs() > self.max_phase_ticks() {
                 // Re-anchor directly on this beacon so only a single load_sample_time occurs.
                 self.set_reference(arrival_tick, master_st);
                 self.mode = ServoMode::Acquire;
@@ -224,7 +268,7 @@ impl ClockServo {
             ServoMode::Holdover => self.mode = ServoMode::Acquire,
             ServoMode::Acquire | ServoMode::Track => {}
         }
-        if err_ticks.abs() > MAX_PHASE_TICKS {
+        if err_ticks.abs() > self.max_phase_ticks() {
             self.outliers = self.outliers.wrapping_add(1);
             return None;
         }
@@ -238,20 +282,21 @@ impl ClockServo {
 
         let integ = self.freq_q16 - e * g.ki_q16;
         let out = integ - e * g.kp_q16;
-        if out.abs() <= MAX_PULL_Q16 {
+        let max_pull = self.max_pull_q16;
+        if out.abs() <= max_pull {
             self.freq_q16 = integ;
             self.out_q16 = out;
         } else {
             if integ.abs() < self.freq_q16.abs() {
                 self.freq_q16 = integ;
             }
-            self.out_q16 = out.clamp(-MAX_PULL_Q16, MAX_PULL_Q16);
+            self.out_q16 = out.clamp(-max_pull, max_pull);
         }
 
         match self.mode {
             ServoMode::Acquire => {
                 self.acq_windows = self.acq_windows.saturating_add(1);
-                if e.abs() < LOCK_TICKS {
+                if e.abs() < self.lock_ticks() {
                     self.lock_count += 1;
                 } else {
                     self.lock_count = 0;
@@ -262,7 +307,7 @@ impl ClockServo {
                     self.win_count = 0;
                 }
             }
-            ServoMode::Track if e.abs() > UNLOCK_TICKS => {
+            ServoMode::Track if e.abs() > self.unlock_ticks() => {
                 self.mode = ServoMode::Acquire;
                 self.lock_count = 0;
                 self.acq_windows = 0;

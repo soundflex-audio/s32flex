@@ -1,40 +1,54 @@
-// 49.152 MHz audio domain time base: 64-bit free-running PLL_OUT counter,
+// 49.152 / 45.1584 MHz audio domain time base: 64-bit free-running PLL_OUT counter,
 // coherent 64-bit Gray CDC to 50 MHz net domain, monotonic phys_sample, and exact ST_LOAD phase jam.
+// Single rate (44.1/48 kHz): 1024 PLL_OUT ticks/sample. Double rate (88.2/96 kHz): 512 ticks/sample.
 module media_time(
  input aud,
  input net,
+ input dbl_net,
+ input r44_net,
  input load_req,
  input [63:0] load_tick,
  input [31:0] load_val,
  output reg [9:0] phase,
  output reg [31:0] aud_st,
- output [31:0] phys_sample,
+ output reg [31:0] phys_sample,
  output reg [31:0] now,
  output reg [31:0] phys_now,
  output reg tick,
  output reg beat,
  output reg st_jam,
- output reg [63:0] gray64
+ output reg [63:0] gray64,
+ output reg dbl_aud,
+ output reg r44_aud
 );
  initial begin
-  phase = 0; aud_st = 0; now = 0; phys_now = 0; tick = 0; beat = 0; st_jam = 0; gray64 = 0;
+  phase = 0; aud_st = 0; phys_sample = 0; now = 0; phys_now = 0;
+  tick = 0; beat = 0; st_jam = 0; gray64 = 0; dbl_aud = 0; r44_aud = 0;
  end
 
  reg [63:0] cycles = 0, code = 0;
- reg [12:0] div = 0;
+ reg [13:0] div = 0;
  reg event_bit = 0, is_beat = 0, jam_tgl = 0;
  (* async_reg="true" *) reg [2:0] load_sync = 0;
+ (* async_reg="true" *) reg [1:0] dbl_s = 0, r44_s = 0;
  reg load_pending = 0;
  reg [63:0] load_tick_a = 0;
  reg [31:0] load_val_a = 0;
 
- assign phys_sample = cycles[41:10];
+ wire end_sample = dbl_aud ? (phase[8:0] == 9'h1ff) : (phase == 10'h3ff);
+ wire [13:0] beat_max = dbl_aud ? (r44_aud ? 14'd8819 : 14'd9599)
+                                : (r44_aud ? 14'd4409 : 14'd4799);
 
- wire [31:0] elapsed_samples =
+ wire [31:0] elap_1x =
   cycles[41:10] - load_tick_a[41:10] - ((cycles[9:0] < load_tick_a[9:0]) ? 32'd1 : 32'd0);
+ wire [31:0] elap_2x =
+  cycles[40:9]  - load_tick_a[40:9]  - ((cycles[8:0] < load_tick_a[8:0]) ? 32'd1 : 32'd0);
+ wire [31:0] elapsed_samples = dbl_aud ? elap_2x : elap_1x;
 
  always @(posedge aud) begin
   load_sync <= {load_sync[1:0], load_req};
+  dbl_s     <= {dbl_s[0], dbl_net};
+  r44_s     <= {r44_s[0], r44_net};
   if (load_sync[2] != load_sync[1]) begin
    load_pending <= 1'b1;
    load_tick_a  <= load_tick;
@@ -43,8 +57,11 @@ module media_time(
 
   cycles <= cycles + 64'd1;
   code   <= cycles ^ (cycles >> 1);
-  phase  <= phase + 10'd1;
-  if (&phase) begin
+  if (end_sample) begin
+   phase       <= 10'd0;
+   phys_sample <= phys_sample + 32'd1;
+   dbl_aud     <= dbl_s[1];
+   r44_aud     <= r44_s[1];
    if (load_pending) begin
     aud_st       <= load_val_a + elapsed_samples + 32'd1;
     load_pending <= 1'b0;
@@ -53,8 +70,10 @@ module media_time(
     aud_st <= aud_st + 32'd1;
    end
    event_bit <= ~event_bit;
-   is_beat   <= (div == 13'd4799);
-   div       <= (div == 13'd4799) ? 13'd0 : (div + 13'd1);
+   is_beat   <= (div >= beat_max);
+   div       <= (div >= beat_max) ? 14'd0 : (div + 14'd1);
+  end else begin
+   phase <= phase + 10'd1;
   end
  end
 
@@ -70,7 +89,7 @@ module media_time(
   st_jam <= 1'b0;
   if (sync[2] != sync[1]) begin
    now      <= aud_st;
-   phys_now <= cycles[41:10];
+   phys_now <= phys_sample;
    tick     <= 1'b1;
    beat     <= is_beat;
    if (jam_seen != jam_tgl) begin

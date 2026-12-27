@@ -16,7 +16,8 @@ use s32_core::preamp;
 use s32_core::ptp::{PtpEngine, PtpOutcome, PtpRole};
 use s32_core::regs::*;
 use s32_core::sched::{self, Assign, RejectReason, SchedCtx, AES67_STREAM_BPS, BRIDGE_RESERVE_BPS};
-use s32_core::servo::{ClockServo, ServoMode};
+use s32_core::servo::{BeaconOutcome, ClockServo, ServoMode};
+use s32_core::timebase::TickClock;
 use s32_core::smart_port::{
     encode_arp_probe, ipv4_header_checksum, slave_mac, EffectivePortRole,
     PortHwState, SmartPortManager, StandbyReason, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_LACP,
@@ -26,12 +27,12 @@ use s32_core::web::{
     parse_config_patch, parse_content_length, render_state_json, ConfigApplyResult, ContentLength,
     WebCallbacks, WebServer, WebSnapshot, INDEX_HTML_GZ,
 };
-use soundflex_protocol::control::TxStreamCfg;
+use soundflex_protocol::control::{SyncBeacon, TxStreamCfg};
 use soundflex_protocol::eth::{encode_eth_frame, Mac};
 use soundflex_protocol::header::{
     CommonHeader, DEV_PORT_BASE, HEADER_LEN, OP_CLOCK_ANNOUNCE_MASTER, OP_DEV_CLAIM,
-    OP_STREAM_ACTIVATE_CONFIG, OP_STREAM_SET_CONFIG, PROTO_VERSION, SVC_CLOCK, SVC_DEV,
-    SVC_STREAM, SVC_VER_CLOCK, SVC_VER_DEV, SVC_VER_STREAM,
+    OP_STREAM_ACTIVATE_CONFIG, OP_STREAM_SET_CONFIG, OP_SYNC_BEACON, PROTO_VERSION, SVC_CLOCK,
+    SVC_DEV, SVC_STREAM, SVC_SYNC, SVC_VER_CLOCK, SVC_VER_DEV, SVC_VER_STREAM, SVC_VER_SYNC,
 };
 
 const MAC_M: Mac = Mac([0x02, 0x53, 0x11, 0x22, 0x33, 0x44]);
@@ -100,6 +101,8 @@ impl FlashStorage for MockFlash {
 struct TriMockBoard {
     ms: u32,
     mute: MuteState,
+    sample_rate_hz: u32,
+    conv_reinits: Vec<(u32, MuteState)>,
     preamp_writes: Vec<u8>,
     flash: MockFlash,
     rebooted: bool,
@@ -111,6 +114,8 @@ impl TriMockBoard {
         Self {
             ms: 0,
             mute: MuteState::MutedNoClock,
+            sample_rate_hz: 48_000,
+            conv_reinits: Vec::new(),
             preamp_writes: Vec::new(),
             flash: MockFlash::new(),
             rebooted: false,
@@ -128,6 +133,12 @@ impl Board for TriMockBoard {
     }
     fn set_mute(&mut self, state: MuteState) {
         self.mute = state;
+    }
+    fn set_sample_rate(&mut self, hz: u32) {
+        self.sample_rate_hz = hz;
+    }
+    fn reinit_converters(&mut self, hz: u32) {
+        self.conv_reinits.push((hz, self.mute));
     }
     fn set_identify(&mut self, _on: bool) {}
     fn feed_watchdog(&mut self) {}
@@ -2608,4 +2619,209 @@ fn mute_all_button_forces_muted_and_dig_mute_until_release_delay() {
     assert_eq!(app.mute_state(), MuteState::Running);
     assert_eq!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
     assert_eq!(fpga.tri_ctrl & TRI_IN_MUTE, 0);
+}
+
+#[test]
+fn multi_rate_caps_timebase_servo_ptp_and_smart_port_interlock() {
+    // 1. DSPro StageGrid 4000 v2 profile advertises all 4 standard SoundGrid rates.
+    let dev = DsproS32::new(MAC_M);
+    assert_eq!(
+        dev.hardware_profile().caps.active_rates(),
+        &[44_100, 48_000, 88_200, 96_000]
+    );
+
+    // 2. TickClock exact conversion in both 48/96 kHz (49.152 MHz) and 44.1/88.2 kHz (45.1584 MHz).
+    let mut clk = TickClock::new();
+    clk.reset(0);
+    assert_eq!(clk.advance(49_152_000), 1_000_000);
+    clk.set_44k1(true);
+    assert_eq!(clk.advance(49_152_000 + 45_158_400), 2_000_000);
+    assert_eq!(clk.us_at(49_152_000 + 45_158_400 - 45_158), 1_999_000);
+    // 2^32-tick jump at 45.1584 MHz: floor((2^32 + 45_158_400) * 625 / 28224) = 96_108_934 us.
+    let big = 49_152_000 + 45_158_400 + (1u64 << 32);
+    assert_eq!(clk.advance(big), 2_000_000 + 95_108_934);
+    clk.set_44k1(false);
+    assert_eq!(clk.advance(big + 49_152_000), 2_000_000 + 95_108_934 + 1_000_000);
+
+    // 3. ClockServo adapts nominal NCO step and ticks/sample (1024 vs 512) across all 4 rates.
+    let mut servo = ClockServo::new();
+    servo.enter_soe();
+    for (rate, exp_nom, tps) in [
+        (44_100u32, NCO_STEP_44K1, 1024u64),
+        (88_200, NCO_STEP_44K1, 512),
+        (96_000, NCO_STEP_NOMINAL, 512),
+        (48_000, NCO_STEP_NOMINAL, 1024),
+    ] {
+        servo.set_sample_rate(rate);
+        assert_eq!(servo.step(), exp_nom, "rate={rate}");
+        assert_eq!(servo.on_master_beacon(1_000_000, 500), BeaconOutcome::Referenced);
+        // Feed 5 exact 100 ms beacons (GAINS_ACQUIRE.window = 5): 0 tick error -> nominal step unchanged.
+        let samples_100ms = rate / 10;
+        let mut last = BeaconOutcome::Ignored;
+        for k in 1..=5u32 {
+            let tk = 1_000_000 + u64::from(samples_100ms * k) * tps;
+            last = servo.on_master_beacon(tk, 500 + samples_100ms * k);
+        }
+        assert!(matches!(last, BeaconOutcome::Step(s) if s == exp_nom), "rate={rate} out={last:?}");
+    }
+
+    // 4. PtpEngine exact tick-to-ns and RTP timestamp scaling for all 4 rates.
+    let mut ptp = PtpEngine::new();
+    ptp.init(MAC_M.0, 0, true);
+    for (rate, ticks_per_sec) in [
+        (48_000u32, 49_152_000u64),
+        (96_000, 49_152_000),
+        (44_100, 45_158_400),
+        (88_200, 45_158_400),
+    ] {
+        ptp.set_sample_rate(rate);
+        ptp.advance_tick(ticks_per_sec);
+        assert_eq!(ptp.ptp_ns_at(ticks_per_sec), 1_000_000_000, "rate={rate}");
+        assert_eq!(ptp.rtp_ts_at(ticks_per_sec), rate, "rate={rate}");
+        ptp.init(MAC_M.0, 0, true);
+    }
+
+    // 5. SmartPortManager blocks AES50 policy & detection while non-48 kHz, and re-enables at 48 kHz.
+    let mut sp = SmartPortManager::new();
+    sp.init(MAC_M.0, PortPolicy::Aes50OnA, false);
+    let hw_a50 = PortHwState {
+        links: LinkStatus { a_up: true, b_up: true },
+        smart_stat: SMART_A50A_CLK_48K,
+        smart_bcast: BCAST_A50_CAND_A | BCAST_A50A_CLK1_48K,
+        ctrl_drops: 0,
+    };
+    let d_48 = sp.poll(100, hw_a50);
+    assert!(d_48.aes50_en && d_48.aes50_clk_rx_en);
+    assert!(sp.role().aes50_info().is_some());
+
+    sp.set_aes50_allowed(false);
+    let d_96 = sp.poll(200, hw_a50);
+    assert!(!d_96.aes50_en && !d_96.aes50_clk_rx_en && !d_96.probe_clk_en_a && !d_96.probe_clk_en_b);
+    assert!(sp.role().aes50_info().is_none());
+
+    // AutoSafe must also ignore AES50 clocks/candidates while non-48 kHz.
+    sp.init(MAC_M.0, PortPolicy::AutoSafe, false);
+    sp.set_aes50_allowed(false);
+    let _ = sp.poll(300, hw_a50);
+    let d_auto = sp.poll(4_000, hw_a50);
+    assert!(!d_auto.aes50_en && !d_auto.aes50_clk_rx_en && !d_auto.probe_clk_en_a);
+    assert!(sp.role().aes50_info().is_none());
+
+    // Re-allowing 48 kHz restores AES50 detection/enable.
+    sp.set_aes50_allowed(true);
+    sp.set_policy(PortPolicy::Aes50OnA, false);
+    let d_back = sp.poll(4_100, hw_a50);
+    assert!(d_back.aes50_en && d_back.aes50_clk_rx_en);
+}
+
+#[test]
+fn multi_rate_app_sg_switch_and_aes50_48k_lock() {
+    let mut fpga = DualBankFakeFpga::new();
+    let mut board = TriMockBoard::new();
+    let mut app = S32App::new_const();
+    app.init(DsproS32::new(MAC_M), MAC_M, &mut fpga, &mut board);
+    assert_eq!(app.sample_rate_hz(), 48_000);
+
+    // Claim and announce an external SoundGrid clock master so subsequent sync.beacons drive rate updates.
+    fpga.push_rx(
+        Port::A,
+        make_sg_frame(CTRL_MAC, MAC_M, ctrl_hdr(SVC_DEV, SVC_VER_DEV, OP_DEV_CLAIM, 1), &[]),
+    );
+    let mut cm_body = Vec::new();
+    cm_body.extend_from_slice(&SGS_MAC.0);
+    cm_body.extend_from_slice(&[1, 1]);
+    cm_body.extend_from_slice(&48_000u32.to_le_bytes());
+    cm_body.extend_from_slice(&0u32.to_le_bytes());
+    fpga.push_rx(
+        Port::A,
+        make_sg_frame(
+            CTRL_MAC,
+            MAC_M,
+            ctrl_hdr(SVC_CLOCK, SVC_VER_CLOCK, OP_CLOCK_ANNOUNCE_MASTER, 2),
+            &cm_body,
+        ),
+    );
+    board.ms = 100;
+    fpga.tick = 4_915_200;
+    app.poll(&mut fpga, &mut board);
+
+    let push_beacon = |fpga: &mut DualBankFakeFpga, st: u32, rate: u32, cookie: u32| {
+        let mut b = [0u8; 48];
+        SyncBeacon {
+            sample_time: st,
+            sample_rate: rate,
+            config_token: 0,
+            transition_state: 0,
+            transition_value: 0,
+        }
+        .encode_body(&mut b)
+        .unwrap();
+        let mut hdr = ctrl_hdr(SVC_SYNC, SVC_VER_SYNC, OP_SYNC_BEACON, cookie);
+        hdr.src_port = SVC_SYNC;
+        hdr.dst_port = SVC_SYNC;
+        fpga.push_rx(Port::A, make_sg_frame(SGS_MAC, Mac([0xFF; 6]), hdr, &b));
+    };
+
+    // Switch to 96 kHz via SoundGrid master beacon.
+    push_beacon(&mut fpga, 10_000, 96_000, 2);
+    board.ms = 200;
+    fpga.tick += 4_915_200;
+    app.poll(&mut fpga, &mut board);
+    assert_eq!(app.sample_rate_hz(), 96_000);
+    assert_eq!(board.sample_rate_hz, 96_000);
+    assert_eq!(fpga.nco, NCO_STEP_NOMINAL);
+    assert_eq!(fpga.tri_ctrl & (TRI_RATE_DBL | TRI_RATE_44K1), TRI_RATE_DBL);
+    assert_eq!(fpga.tri_ctrl & TRI_AES50_CLK_RX_EN, 0);
+    assert_ne!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
+    assert!(
+        board.conv_reinits.last() == Some(&(96_000, MuteState::MutedNoClock))
+            || board.conv_reinits.last() == Some(&(96_000, MuteState::Muted)),
+        "converters must reinit while still muted: {:?}",
+        board.conv_reinits
+    );
+
+    // Switch to 44.1 kHz.
+    push_beacon(&mut fpga, 20_000, 44_100, 3);
+    board.ms = 300;
+    fpga.tick += 4_915_200;
+    app.poll(&mut fpga, &mut board);
+    assert_eq!(app.sample_rate_hz(), 44_100);
+    assert_eq!(board.sample_rate_hz, 44_100);
+    assert_eq!(fpga.nco, NCO_STEP_44K1);
+    assert_eq!(fpga.tri_ctrl & (TRI_RATE_DBL | TRI_RATE_44K1), TRI_RATE_44K1);
+    assert_eq!(fpga.tri_ctrl & TRI_AES50_CLK_RX_EN, 0);
+
+    // Switch to 88.2 kHz.
+    push_beacon(&mut fpga, 30_000, 88_200, 4);
+    board.ms = 400;
+    fpga.tick += 4_515_840;
+    app.poll(&mut fpga, &mut board);
+    assert_eq!(app.sample_rate_hz(), 88_200);
+    assert_eq!(board.sample_rate_hz, 88_200);
+    assert_eq!(fpga.nco, NCO_STEP_44K1);
+    assert_eq!(fpga.tri_ctrl & (TRI_RATE_DBL | TRI_RATE_44K1), TRI_RATE_DBL | TRI_RATE_44K1);
+    assert_eq!(fpga.tri_ctrl & TRI_AES50_CLK_RX_EN, 0);
+
+    // Switching primary protocol to AES50 immediately snaps rate back to 48 kHz (even before next poll) and locks it there.
+    let mut cfg = *app.config();
+    cfg.primary_proto = PrimaryProto::Aes50;
+    app.set_device_config(cfg, &mut fpga, &mut board).unwrap();
+    assert_eq!(app.sample_rate_hz(), 48_000);
+    assert_eq!(fpga.tri_ctrl & (TRI_RATE_DBL | TRI_RATE_44K1), 0);
+    board.ms = 500;
+    fpga.tick += 4_515_840;
+    app.poll(&mut fpga, &mut board);
+    assert_eq!(app.sample_rate_hz(), 48_000);
+    assert_eq!(board.sample_rate_hz, 48_000);
+    assert_eq!(fpga.nco, NCO_STEP_NOMINAL);
+    assert_eq!(fpga.tri_ctrl & (TRI_RATE_DBL | TRI_RATE_44K1), 0);
+    assert_ne!(fpga.tri_ctrl & TRI_AES50_CLK_RX_EN, 0);
+
+    // A 96 kHz SG beacon while AES50 is primary must not change the hardware rate.
+    push_beacon(&mut fpga, 40_000, 96_000, 5);
+    board.ms = 600;
+    fpga.tick += 4_915_200;
+    app.poll(&mut fpga, &mut board);
+    assert_eq!(app.sample_rate_hz(), 48_000);
+    assert_eq!(fpga.tri_ctrl & (TRI_RATE_DBL | TRI_RATE_44K1), 0);
 }

@@ -22,7 +22,7 @@ use crate::regs::*;
 use crate::sched::{self, Assign, Plan, SchedCtx};
 use crate::servo::{BeaconOutcome, ClockServo, ServoMode};
 use crate::smart_port::{EffectivePortRole, PortHwDirectives, PortHwState, SmartPortManager};
-use crate::timebase::{TickClock, TICKS_PER_100MS};
+use crate::timebase::{TickClock, TICKS_PER_100MS, TICKS_PER_100MS_44K1};
 use crate::web::{ConfigApplyResult, WebCallbacks, WebServer, WebSnapshot};
 use soundflex_protocol::clock::ClockEvent;
 use soundflex_protocol::control::{SyncBeacon, ROUTED_RX_FLAGS};
@@ -57,6 +57,9 @@ pub trait Board {
     fn millis(&mut self) -> u32;
     fn preamp_write(&mut self, bank: u8, image: &[u8; preamp::IMAGE_BYTES]);
     fn set_mute(&mut self, state: MuteState);
+    fn set_sample_rate(&mut self, _hz: u32) {}
+    /// Re-program on-board ADC/DAC control registers while analog outputs are muted.
+    fn reinit_converters(&mut self, _hz: u32) {}
     fn set_identify(&mut self, on: bool);
     fn feed_watchdog(&mut self);
     fn mute_switch_active(&mut self) -> bool {
@@ -256,13 +259,13 @@ fn tunnel_request(payload: &[u8]) -> Option<(u32, u16)> {
     Some((u32::from_le_bytes([b[0], b[1], b[2], b[3]]), u16::from_le_bytes([b[6], b[7]])))
 }
 
-fn beacon_sample_time(payload: &[u8]) -> Option<u32> {
+fn beacon_sample_time_and_rate(payload: &[u8]) -> Option<(u32, u32)> {
     let h = CommonHeader::decode(payload)?;
     if h.is_reply() || h.src_port != SVC_SYNC || h.dst_port != SVC_SYNC || h.opcode != OP_SYNC_BEACON {
         return None;
     }
-    let b = payload.get(HEADER_LEN..HEADER_LEN + 48)?;
-    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    let beacon = SyncBeacon::decode_body(payload.get(HEADER_LEN..)?)?;
+    Some((beacon.sample_time, beacon.sample_rate))
 }
 
 pub struct S32App {
@@ -309,6 +312,8 @@ pub struct S32App {
     mute: MuteState,
     dig_mute: bool,
     in_mute: bool,
+    sample_rate_hz: u32,
+    conv_reinit_needed: bool,
     reboot_at_ms: Option<u32>,
     last_rx_len: u16,
     leds: StatusLeds,
@@ -365,6 +370,8 @@ impl S32App {
             mute: MuteState::MutedNoClock,
             dig_mute: true,
             in_mute: false,
+            sample_rate_hz: 48_000,
+            conv_reinit_needed: false,
             reboot_at_ms: None,
             last_rx_len: 0,
             leds: StatusLeds::new(),
@@ -442,6 +449,7 @@ impl S32App {
         fpga.set_mac(mac.0);
         let now_ms = board.millis();
         let (tick, st) = fpga.tick_and_st();
+        self.clock.set_44k1(false);
         self.clock.reset(tick);
         let now_us = self.clock.advance(tick);
         self.last_100ms_tick = tick;
@@ -473,6 +481,9 @@ impl S32App {
         self.mute = MuteState::MutedNoClock;
         self.dig_mute = true;
         self.in_mute = false;
+        self.sample_rate_hz = 48_000;
+        self.conv_reinit_needed = false;
+        board.set_sample_rate(48_000);
         board.set_mute(self.mute);
         self.unmute_since = None;
         self.pending_gain = [None; PREAMP_CHANNELS];
@@ -555,6 +566,9 @@ impl S32App {
         fpga: &mut F,
         board: &mut B,
     ) {
+        if cfg.primary_proto != PrimaryProto::SoundGrid && self.sample_rate_hz != 48_000 {
+            self.apply_sample_rate(48_000, fpga, board);
+        }
         self.backend.allow_sg_control = cfg.primary_proto == PrimaryProto::SoundGrid;
         self.ptp.set_force_master(cfg.clock_mode == ClockMode::Internal);
 
@@ -623,7 +637,7 @@ impl S32App {
         let role = self.smart_port.role();
         let mut en = tx_cfg.enable_mask & 0x0F;
         let mut pm = tx_cfg.port_mask & 0x0F;
-        if self.net.ip() == [0; 4] {
+        if self.net.ip() == [0; 4] || self.sample_rate_hz != 48_000 {
             return (0, pm);
         }
         if !role.is_dual_lag() {
@@ -639,6 +653,55 @@ impl S32App {
             }
         }
         (en, pm)
+    }
+
+    pub const fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz
+    }
+
+    const fn rate_ctrl_bits(&self) -> u32 {
+        match self.sample_rate_hz {
+            44_100 => TRI_RATE_44K1,
+            88_200 => TRI_RATE_DBL | TRI_RATE_44K1,
+            96_000 => TRI_RATE_DBL,
+            _ => 0,
+        }
+    }
+
+    fn apply_sample_rate<F: FpgaPort, B: Board>(&mut self, hz: u32, fpga: &mut F, board: &mut B) {
+        let rate = match hz {
+            44_100 | 48_000 | 88_200 | 96_000 => hz,
+            _ => return,
+        };
+        if rate == self.sample_rate_hz {
+            return;
+        }
+        // AES50 only supports 48 kHz; never leave 48 kHz while AES50 is primary or active.
+        if self.tri_capable
+            && rate != 48_000
+            && (self.config_store.applied().primary_proto == PrimaryProto::Aes50
+                || self.smart_port.role().aes50_info().is_some())
+        {
+            return;
+        }
+        self.sample_rate_hz = rate;
+        self.conv_reinit_needed = true;
+        self.unmute_since = None;
+        self.dig_mute = true;
+        if self.mute == MuteState::Running {
+            self.mute = MuteState::Muted;
+            board.set_mute(MuteState::Muted);
+        }
+        board.set_sample_rate(rate);
+        self.clock.set_44k1(matches!(rate, 44_100 | 88_200));
+        self.servo.set_sample_rate(rate);
+        self.ptp.set_sample_rate(rate);
+        self.smart_port.set_aes50_allowed(rate == 48_000);
+        fpga.set_nco_step(self.servo.step());
+        self.stats.nco_writes += 1;
+        self.write_tri_ctrl(fpga, true);
+        self.streams_dirty = true;
+        self.aes67_shadow_dirty = true;
     }
 
     fn write_tri_ctrl<F: FpgaPort>(&mut self, fpga: &mut F, pulse_ring_clear: bool) {
@@ -677,10 +740,12 @@ impl S32App {
             w |= TRI_SWITCH_FWD_EN;
         }
         w |= TRI_IP_CTRL_RX_EN;
-        if matches!(
-            cfg.port_policy,
-            PortPolicy::AutoSafe | PortPolicy::Aes50OnA | PortPolicy::Aes50OnB
-        ) {
+        if self.sample_rate_hz == 48_000
+            && matches!(
+                cfg.port_policy,
+                PortPolicy::AutoSafe | PortPolicy::Aes50OnA | PortPolicy::Aes50OnB
+            )
+        {
             w |= TRI_AES50_CLK_RX_EN;
         }
         if self.dig_mute || matches!(role, EffectivePortRole::Aes50 { trial: true, .. }) {
@@ -689,6 +754,7 @@ impl S32App {
         if self.in_mute {
             w |= TRI_IN_MUTE;
         }
+        w |= self.rate_ctrl_bits();
         if role.sg_rx_masked(Port::A) {
             w |= TRI_SG_RX_MASK_A;
         }
@@ -757,6 +823,7 @@ impl S32App {
         if self.in_mute {
             w |= TRI_IN_MUTE;
         }
+        w |= self.rate_ctrl_bits();
         if w != self.tri_ctrl_cache {
             self.tri_ctrl_cache = w;
             fpga.write_tri_ctrl(w);
@@ -899,19 +966,35 @@ impl S32App {
             self.on_event(ev, fpga);
         }
 
+        // 2b. Sample rate updates (SG 44.1 / 48 / 88.2 / 96 kHz; AES50 & AES67 locked to 48 kHz)
+        let desired_rate = if self.tri_capable && primary_proto != PrimaryProto::SoundGrid {
+            48_000
+        } else {
+            let r = self.node.sample_rate();
+            if r != 0 { r } else { self.sample_rate_hz }
+        };
+        if desired_rate != self.sample_rate_hz {
+            self.apply_sample_rate(desired_rate, fpga, board);
+        }
+
         // 3. Audio-domain 100 ms ramp back to nominal in Internal mode
+        let ticks_100ms = if self.clock.is_44k1() {
+            TICKS_PER_100MS_44K1
+        } else {
+            TICKS_PER_100MS
+        };
         let dt_100ms = now_tick.wrapping_sub(self.last_100ms_tick);
         if dt_100ms > (1u64 << 63) {
             self.last_100ms_tick = now_tick;
-        } else if dt_100ms > 10 * TICKS_PER_100MS {
+        } else if dt_100ms > 10 * ticks_100ms {
             self.last_100ms_tick = now_tick;
             if let Some(s) = self.servo.on_100ms() {
                 fpga.set_nco_step(s);
                 self.stats.nco_writes += 1;
             }
         } else {
-            while now_tick.wrapping_sub(self.last_100ms_tick) >= TICKS_PER_100MS {
-                self.last_100ms_tick = self.last_100ms_tick.wrapping_add(TICKS_PER_100MS);
+            while now_tick.wrapping_sub(self.last_100ms_tick) >= ticks_100ms {
+                self.last_100ms_tick = self.last_100ms_tick.wrapping_add(ticks_100ms);
                 if let Some(s) = self.servo.on_100ms() {
                     fpga.set_nco_step(s);
                     self.stats.nco_writes += 1;
@@ -1106,8 +1189,10 @@ impl S32App {
         }
 
         if sg_clock {
-            if let Some(st) = beacon_sample_time(eth.payload) {
-                let from_master = !self.node.is_clock_master()
+            if let Some((st, beacon_rate)) = beacon_sample_time_and_rate(eth.payload) {
+                let rate_ok = beacon_rate == 0 || beacon_rate == self.sample_rate_hz;
+                let from_master = rate_ok
+                    && !self.node.is_clock_master()
                     && self.node.clock_master().map(|m| m.mac) == Some(eth.src);
                 if from_master {
                     match self.servo.on_master_beacon(ts_tick, st) {
@@ -1418,8 +1503,13 @@ impl S32App {
             match self.node.active_config() {
                 Some(cfg) => {
                     let prev_pins = self.plan.pins;
+                    let sched_rate = if cfg.sample_rate != 0 {
+                        cfg.sample_rate
+                    } else {
+                        self.sample_rate_hz
+                    };
                     self.plan =
-                        sched::plan_with_ctx(cfg.tx_streams(), cfg.sample_rate, ctx, Some(&prev_pins));
+                        sched::plan_with_ctx(cfg.tx_streams(), sched_rate, ctx, Some(&prev_pins));
                     let mut used = [false; HW_TX_STREAMS];
                     for (i, s) in cfg.tx_streams().iter().enumerate() {
                         if let Assign::Port { port, slot } = self.plan.assign[i] {
@@ -1752,6 +1842,7 @@ impl S32App {
         self.last_a50_fresh_ok = (bcast & BCAST_A50_FRESH_OK) != 0;
         if !pll_locked || pll_unlock_sticky {
             self.pll_fault_until_ms = Some(now_ms.wrapping_add(500));
+            self.conv_reinit_needed = true;
         }
         let role = self.smart_port.role();
         let trial_attach = matches!(role, EffectivePortRole::Aes50 { trial: true, .. });
@@ -1781,6 +1872,13 @@ impl S32App {
                 (clk, clk && a50_active && a50_fresh)
             }
         };
+
+        if self.conv_reinit_needed && pll_locked && !pll_unlock_sticky && !ring_clearing && self.mute != MuteState::Running {
+            // Re-program ADC/DAC registers while PA8 is still muted, then require a full settle window.
+            board.reinit_converters(self.sample_rate_hz);
+            self.conv_reinit_needed = false;
+            self.unmute_since = Some(now_ms);
+        }
 
         let stable_ok = !switch_muted && pll_locked && !pll_unlock_sticky && !ring_clearing && !trial_attach && primary_ready;
         let target = if stable_ok {

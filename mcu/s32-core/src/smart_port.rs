@@ -224,6 +224,7 @@ pub struct SmartPortManager {
     mac_s: [u8; 6],
     policy: PortPolicy,
     aes50_pref_master: bool,
+    aes50_allowed: bool,
     role: EffectivePortRole,
     active_port: Port,
     active_fixed: bool,
@@ -271,6 +272,7 @@ impl SmartPortManager {
             mac_s: [0; 6],
             policy: PortPolicy::AutoSafe,
             aes50_pref_master: false,
+            aes50_allowed: true,
             role: EffectivePortRole::Single(Port::A),
             active_port: Port::A,
             active_fixed: false,
@@ -365,6 +367,21 @@ impl SmartPortManager {
             },
             PortPolicy::AutoSafe => EffectivePortRole::Single(self.active_port),
         };
+    }
+
+    pub fn set_aes50_allowed(&mut self, allowed: bool) {
+        self.aes50_allowed = allowed;
+        if !allowed {
+            self.a50_probe = Aes50ProbeState::Idle;
+            if let EffectivePortRole::Aes50 { eth_port, .. } = self.role {
+                self.active_port = eth_port;
+                self.role = EffectivePortRole::Single(eth_port);
+            }
+        }
+    }
+
+    pub const fn aes50_allowed(&self) -> bool {
+        self.aes50_allowed
     }
 
     pub const fn policy(&self) -> PortPolicy {
@@ -1029,21 +1046,29 @@ impl SmartPortManager {
             }
             PortPolicy::Aes50OnA => {
                 self.active_port = Port::B;
-                self.role = EffectivePortRole::Aes50 {
-                    aes50_port: Port::A,
-                    eth_port: Port::B,
-                    master: self.aes50_pref_master,
-                    trial: false,
+                self.role = if self.aes50_allowed {
+                    EffectivePortRole::Aes50 {
+                        aes50_port: Port::A,
+                        eth_port: Port::B,
+                        master: self.aes50_pref_master,
+                        trial: false,
+                    }
+                } else {
+                    EffectivePortRole::Single(Port::B)
                 };
                 return self.build_directives(hw);
             }
             PortPolicy::Aes50OnB => {
                 self.active_port = Port::A;
-                self.role = EffectivePortRole::Aes50 {
-                    aes50_port: Port::B,
-                    eth_port: Port::A,
-                    master: self.aes50_pref_master,
-                    trial: false,
+                self.role = if self.aes50_allowed {
+                    EffectivePortRole::Aes50 {
+                        aes50_port: Port::B,
+                        eth_port: Port::A,
+                        master: self.aes50_pref_master,
+                        trial: false,
+                    }
+                } else {
+                    EffectivePortRole::Single(Port::A)
                 };
                 return self.build_directives(hw);
             }
@@ -1255,6 +1280,10 @@ impl SmartPortManager {
     }
 
     fn poll_aes50_detect(&mut self, now_ms: u32, hw: PortHwState) -> bool {
+        if !self.aes50_allowed {
+            self.a50_probe = Aes50ProbeState::Idle;
+            return false;
+        }
         let eth_seen = [
             (hw.smart_bcast & BCAST_ETH_SEEN_A) != 0,
             (hw.smart_bcast & BCAST_ETH_SEEN_B) != 0,
@@ -1467,12 +1496,13 @@ impl SmartPortManager {
             a_rx,
             b_rx,
             switch_fwd_en,
-            aes50_en,
+            aes50_en: aes50_en && self.aes50_allowed,
             aes50_port,
             aes50_master,
-            aes50_clk_rx_en: matches!(self.policy, PortPolicy::AutoSafe | PortPolicy::Aes50OnA | PortPolicy::Aes50OnB),
-            probe_clk_en_a,
-            probe_clk_en_b,
+            aes50_clk_rx_en: self.aes50_allowed
+                && matches!(self.policy, PortPolicy::AutoSafe | PortPolicy::Aes50OnA | PortPolicy::Aes50OnB),
+            probe_clk_en_a: probe_clk_en_a && self.aes50_allowed,
+            probe_clk_en_b: probe_clk_en_b && self.aes50_allowed,
             probe_pair,
             sg_rx_mask_a: self.role.sg_rx_masked(Port::A),
             sg_rx_mask_b: self.role.sg_rx_masked(Port::B),
