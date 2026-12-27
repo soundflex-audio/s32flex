@@ -19,6 +19,8 @@ module tx_port #(parameter PORT = 0)(
  input beacon_en,
  input beacon_vlan,
  input beacon_port,
+ input rate_dbl,
+ input rate_44k1,
  input [31:0] trans_state,
  input [31:0] trans_value,
  input cfg_wr,
@@ -154,8 +156,9 @@ module tx_port #(parameter PORT = 0)(
    default: if (beacon) begin
     case (ix)
      12'd36, 12'd37, 12'd38, 12'd39: octet = stamp[ix[1:0] * 8 +: 8];
-     12'd52: octet = 8'h80;
-     12'd53: octet = 8'hbb;
+     12'd52: octet = rate_44k1 ? (rate_dbl ? 8'h88 : 8'h44) : (rate_dbl ? 8'h00 : 8'h80);
+     12'd53: octet = rate_44k1 ? (rate_dbl ? 8'h58 : 8'hac) : (rate_dbl ? 8'h77 : 8'hbb);
+     12'd54: octet = {7'd0, rate_dbl};
      12'd64, 12'd65, 12'd66, 12'd67: octet = session[ix[1:0] * 8 +: 8];
      12'd72: octet = 8'd1;
      12'd76, 12'd77, 12'd78, 12'd79: octet = transition[ix[1:0] * 8 +: 8];

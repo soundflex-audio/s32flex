@@ -74,7 +74,7 @@ pub extern "C" fn s32_main() -> ! {
     }
     fpga.release_converters();
     board::delay_ms(250);
-    board::converters_init();
+    board::converters_init(false);
     fpga.scan_phys();
 
     let mac = board::uid_mac();

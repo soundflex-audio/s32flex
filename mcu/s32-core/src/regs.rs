@@ -78,6 +78,9 @@ pub const REG_TX_WIN_BASE: u16 = 0x1000;
 pub const NCO_STEP_NOMINAL: u32 = 131_941_395;
 pub const NCO_STEP_MIN: u32 = 131_915_007;
 pub const NCO_STEP_MAX: u32 = 131_967_783;
+pub const NCO_STEP_44K1: u32 = 121_221_157;
+pub const NCO_STEP_44K1_MIN: u32 = 121_196_913;
+pub const NCO_STEP_44K1_MAX: u32 = 121_245_401;
 
 // REG_CTRL bit positions
 pub const CTRL_BEACON_EN: u32 = 1 << 0;
@@ -135,6 +138,8 @@ pub const TRI_A50_PROBE_PAIR: u32 = 1 << 16;
 pub const TRI_SG_RX_MASK_A: u32 = 1 << 17;
 pub const TRI_SG_RX_MASK_B: u32 = 1 << 18;
 pub const TRI_IN_MUTE: u32 = 1 << 19;
+pub const TRI_RATE_DBL: u32 = 1 << 20;
+pub const TRI_RATE_44K1: u32 = 1 << 21;
 
 // REG_SMART_STAT bit positions
 pub const SMART_SW_FLAP_ALERT: u32 = 1 << 0;

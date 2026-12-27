@@ -77,3 +77,6 @@ localparam [14:0] REG_TX_WIN_BASE    = 15'h1000;
 localparam [31:0] NCO_STEP_NOMINAL   = 32'd131941395;
 localparam [31:0] NCO_STEP_MIN       = 32'd131915007;
 localparam [31:0] NCO_STEP_MAX       = 32'd131967783;
+localparam [31:0] NCO_STEP_44K1      = 32'd121221157;
+localparam [31:0] NCO_STEP_44K1_MIN  = 32'd121196913;
+localparam [31:0] NCO_STEP_44K1_MAX  = 32'd121245401;

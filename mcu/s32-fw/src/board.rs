@@ -16,6 +16,7 @@ use s32_core::preamp::IMAGE_BYTES;
 use soundflex_protocol::eth::Mac;
 
 static TICKS_MS: AtomicU32 = AtomicU32::new(0);
+static CONV_DBL: AtomicU32 = AtomicU32::new(0);
 
 const POLL_LIMIT: u32 = 1_000_000;
 
@@ -285,19 +286,20 @@ fn write_aux_device(port: u32, cs_mask: u32, bytes: &[u8]) {
     set(port, cs_mask);
 }
 
-/// Program on-board ADC/DAC control registers (CS4385 & PCM1690 TDM8 setup).
-pub fn converters_init() {
-    const SEQ: [(u32, u32, &[u8]); 7] = [
-        (GPIOC, PC4_ADC_CS, &[0x9E, 0x01, 0x8B]),
-        (GPIOB, PB12_DAC_CS, &[0x30, 0x02, 0x81]),
-        (GPIOB, PB12_DAC_CS, &[0x30, 0x03, 0xC0]),
-        (GPIOB, PB12_DAC_CS, &[0x30, 0x08, 0x00]),
-        (GPIOB, PB12_DAC_CS, &[0x30, 0x02, 0x80]),
-        (GPIOB, PB12_DAC_CS, &[0x40, 0xAD]),
-        (GPIOB, PB12_DAC_CS, &[0x41, 0x86]),
+/// Program on-board ADC/DAC control registers (CS5368, CS4385 & PCM1690 TDM8 setup).
+/// At 88.2 / 96 kHz (`dbl = true`), switches converters to double-speed / high-speed TDM8 (MCLK = BCLK = 256*Fs).
+pub fn converters_init(dbl: bool) {
+    let seq: [(u32, u32, [u8; 3], usize); 7] = [
+        (GPIOC, PC4_ADC_CS, [0x9E, 0x01, if dbl { 0x9B } else { 0x8B }], 3),
+        (GPIOB, PB12_DAC_CS, [0x30, 0x02, 0x81], 3),
+        (GPIOB, PB12_DAC_CS, [0x30, 0x03, if dbl { 0xC1 } else { 0xC0 }], 3),
+        (GPIOB, PB12_DAC_CS, [0x30, 0x08, 0x00], 3),
+        (GPIOB, PB12_DAC_CS, [0x30, 0x02, 0x80], 3),
+        (GPIOB, PB12_DAC_CS, [0x40, if dbl { 0xAE } else { 0xAD }, 0], 2),
+        (GPIOB, PB12_DAC_CS, [0x41, if dbl { 0x88 } else { 0x86 }, 0], 2),
     ];
-    for (port, cs, data) in SEQ {
-        write_aux_device(port, cs, data);
+    for (port, cs, data, len) in seq {
+        write_aux_device(port, cs, &data[..len]);
         // Satisfy PCM1690 t_MHH (>= 100 ns CS high between consecutive frames) even if inlined.
         cortex_m::asm::delay(240);
     }
@@ -556,10 +558,17 @@ impl Board for S32Board {
     }
 
     fn set_mute(&mut self, state: MuteState) {
-        if state == MuteState::Running {
-            converters_init();
-        }
         mute_set(state);
+    }
+
+    fn set_sample_rate(&mut self, hz: u32) {
+        CONV_DBL.store(u32::from(hz >= 88_200), Ordering::Relaxed);
+    }
+
+    fn reinit_converters(&mut self, hz: u32) {
+        let dbl = hz >= 88_200;
+        CONV_DBL.store(u32::from(dbl), Ordering::Relaxed);
+        converters_init(dbl);
     }
 
     fn set_identify(&mut self, _on: bool) {

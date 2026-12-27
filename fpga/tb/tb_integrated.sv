@@ -549,7 +549,7 @@ module tb_integrated;
  // Monitor for P0-1 regression: record when gain_toggle is consumed on slot == 5
  reg saw_gain_slot5 = 0;
  always @(posedge pll_out) begin
-  if ((dut.audio.gs[1] != dut.audio.gs[2]) && (dut.audio.slot == 4'd5))
+  if ((dut.audio.gs[1] != dut.audio.gs[2]) && (dut.audio.slot == 3'd5))
    saw_gain_slot5 <= 1'b1;
  end
 
@@ -1028,7 +1028,7 @@ module tb_integrated;
     exp_goal  = 24'h00110000 + (ph[23:0] << 12);
     exp_delta = 24'h00001000 + ph[23:0];
     spi_w32(REG_GAIN_TARGET, {8'd0, exp_goal});
-    wait (dut.audio.slot == ph[3:0]);
+    wait (dut.audio.slot == ph[2:0]);
     @(posedge pll_out);
     spi_w32(REG_GAIN_COMMIT, (32'd3 << 24) | {8'd0, exp_delta});
     #2000;
@@ -1042,7 +1042,7 @@ module tb_integrated;
     exp_goal  = 24'h00120000 + (ph[23:0] << 12);
     exp_delta = 24'h00002000 + ph[23:0];
     spi_w32(REG_GAIN_TARGET, {8'd0, exp_goal});
-    wait (dut.audio.slot == ph[3:0]);
+    wait (dut.audio.slot == ph[2:0]);
     @(posedge pll_out);
     spi_w32(REG_GAIN_COMMIT, (32'd1 << 29) | (32'd4 << 24) | {8'd0, exp_delta});
     #2000;
@@ -1885,9 +1885,203 @@ module tb_integrated;
             cs_bytes[8], cs_bytes[9], p16a_ch[0], p16b_ch[7]);
   end
 
+  // TEST 28: Multi-rate (96 kHz, 44.1 kHz, 88.2 kHz): 8-cycle 4-DSP engine, 2x TDM8/DL32 I2S,
+  // AES3 CS Byte 0/4 rate bits, ADAT/P16 gating at 2x, NCO 44.1k band, and AES50 48k interlock.
+  begin : test28_multi_rate
+   reg [23:0] dl_l[0:7], dl_r[0:7], tdm_ch[0:15];
+   reg [7:0]  cs_b[0:4];
+   reg [7:0]  bsr;
+   reg [27:0] word28;
+   reg        prev_b, cur_b, ebit, found, quiet_err;
+   integer    bit_i, hc_i, c, f_i, t_c, t_b, dl_pad_err, dl_eq_err;
+
+   // 28a) 96 kHz (dbl=1, r44=0) with AES67 2-stream loopback + attempt to set aes50_en=1 (must stay blocked)
+   loop_ab = 1'b1;
+   spi_w32(REG_TRI_CTRL, (32'd1 << 20) | (32'd1 << 12) | (32'd1 << 3) | 32'd1); // dbl=1, ring_clr, a67_tx, primary=AES67
+   #100000;
+   spi_r32(REG_TRI_CTRL, r);
+   check(r[20] == 1'b1 && r[21] == 1'b0 && dut.dbl_aud == 1'b1, "TEST 28a: 96 kHz dbl_aud active");
+   // Hardware AES50 interlock: writing aes50_en=1 while dbl=1 must clear aes50_en and keep Ethernet unblocked
+   spi_w32(REG_TRI_CTRL, (32'd1 << 20) | (32'd1 << 3) | (32'd1 << 2) | 32'd1);
+   #20000;
+   spi_r32(REG_TRI_CTRL, r);
+   check(r[2] == 1'b0 && dut.aes50_active == 1'b0 && dut.cutover_busy == 1'b0 &&
+         dut.porta_aes50_owned == 1'b0 && dut.portb_aes50_owned == 1'b0,
+         "TEST 28a: AES50 blocked & Ethernet unblocked in 96 kHz mode");
+   spi_w32(REG_TRI_CTRL, (32'd1 << 20) | (32'd1 << 3) | 32'd1);
+   // Refresh AES67 RX offset at 96 kHz and run loopback
+   spi_r32(REG_ST_NOW, st0);
+   spi_w32(REG_AES67_RX_OFF0,     (dut.phys_now + 32'h00010000) - st0);
+   spi_w32(REG_AES67_RX_OFF0 + 1, (dut.phys_now + 32'h00010000) - st0);
+   spi_w32(REG_AES67_TX_SH, 32'h00000003);
+   spi_w32(REG_ACT_CTRL, 32'd6);
+   #1600000;
+
+   // Verify ADAT1, ADAT2, P16_A, P16_B stay strictly 0 at 96 kHz
+   quiet_err = 1'b0;
+   for (bit_i = 0; bit_i < 1500; bit_i = bit_i + 1) begin
+    @(negedge pll_out);
+    if (adat1 !== 1'b0 || adat2 !== 1'b0 || p16_ap !== 1'b0 || p16_am !== 1'b0 ||
+        p16_bp !== 1'b0 || p16_bm !== 1'b0) quiet_err = 1'b1;
+   end
+   check(!quiet_err, "TEST 28a: ADAT1/2 and UltraNet P16 A/B held strictly quiet (0) at 96 kHz");
+
+   // Concurrent wire-level 96 kHz S32 TDM8 vs DL32 8-lane I2S frame capture
+   dl_pad_err = 0; dl_eq_err = 0;
+   for (c = 0; c < 8; c = c + 1) begin dl_l[c] = 0; dl_r[c] = 0; end
+   for (c = 0; c < 16; c = c + 1) tdm_ch[c] = 0;
+   @(negedge dl_lrck);
+   fork
+    begin : cap_tdm8_96
+     for (t_c = 0; t_c < 8; t_c = t_c + 1) begin
+      for (t_b = 0; t_b < 32; t_b = t_b + 1) begin
+       @(posedge da_bclk);
+       if (t_b < 24) begin
+        tdm_ch[t_c]     = {tdm_ch[t_c][22:0],     da_data0};
+        tdm_ch[t_c + 8] = {tdm_ch[t_c + 8][22:0], da_data1};
+       end
+      end
+     end
+    end
+    begin : cap_dl32_96
+     for (bit_i = 0; bit_i < 32; bit_i = bit_i + 1) begin
+      @(posedge dl_bclk);
+      if (bit_i == 0 || bit_i >= 25) begin
+       if (dl_data !== 8'd0) dl_pad_err = dl_pad_err + 1;
+      end else begin
+       for (c = 0; c < 8; c = c + 1) dl_l[c] = {dl_l[c][22:0], dl_data[c]};
+      end
+     end
+     @(posedge dl_lrck);
+     for (bit_i = 0; bit_i < 32; bit_i = bit_i + 1) begin
+      @(posedge dl_bclk);
+      if (bit_i == 0 || bit_i >= 25) begin
+       if (dl_data !== 8'd0) dl_pad_err = dl_pad_err + 1;
+      end else begin
+       for (c = 0; c < 8; c = c + 1) dl_r[c] = {dl_r[c][22:0], dl_data[c]};
+      end
+     end
+    end
+   join
+   for (c = 0; c < 8; c = c + 1) begin
+    if (dl_l[c] !== tdm_ch[2 * c] || dl_r[c] !== tdm_ch[2 * c + 1]) dl_eq_err = dl_eq_err + 1;
+   end
+   for (c = 0; c < 16; c = c + 1) begin
+    if (dac_cap[c] !== tdm_ch[c]) dl_eq_err = dl_eq_err + 1;
+   end
+   check(dl_pad_err == 0 && dl_eq_err == 0 &&
+         tdm_ch[0] > 24'h010000 && tdm_ch[7] > tdm_ch[0] &&
+         tdm_ch[8] > 24'h010000 && tdm_ch[15] > tdm_ch[8],
+         "TEST 28a: 96 kHz S32 TDM8 (FSYNC-aligned + falling-BCLK launch) and DL32 I2S match bit-for-bit");
+
+   // Decode AES3_A_TXP at 96 kHz (step on phase[1:0]==1): Byte 0 == 0x11, Byte 4 == 0x20
+   for (f_i = 0; f_i < 5; f_i = f_i + 1) cs_b[f_i] = 8'd0;
+   bsr = 8'd0; prev_b = aes_ap; found = 1'b0;
+   for (bit_i = 0; bit_i < 30000 && !found; bit_i = bit_i + 1) begin
+    @(negedge pll_out); while (dut.phase[1:0] != 2'd1) @(negedge pll_out);
+    cur_b = aes_ap; ebit = cur_b ^ prev_b; prev_b = cur_b;
+    bsr = {bsr[6:0], ebit};
+    if (bsr == 8'h9C) found = 1'b1; // Z preamble = frame 0 subframe A
+   end
+   if (found) begin
+    for (f_i = 0; f_i < 40; f_i = f_i + 1) begin
+     if (f_i > 0) begin
+      // Skip subframe B (64 half-cells) + next subframe A preamble (8 half-cells) = 72 half-cells
+      for (hc_i = 0; hc_i < 72; hc_i = hc_i + 1) begin
+       @(negedge pll_out); while (dut.phase[1:0] != 2'd1) @(negedge pll_out);
+       prev_b = aes_ap;
+      end
+     end
+     word28 = 0;
+     for (hc_i = 0; hc_i < 56; hc_i = hc_i + 1) begin
+      @(negedge pll_out); while (dut.phase[1:0] != 2'd1) @(negedge pll_out);
+      cur_b = aes_ap; ebit = cur_b ^ prev_b; prev_b = cur_b;
+      if (hc_i[0]) word28[hc_i >> 1] = ebit;
+     end
+     cs_b[f_i >> 3][f_i[2:0]] = word28[26];
+    end
+   end
+   check(found && cs_b[0] == 8'h11 && cs_b[4] == 8'h20,
+         "TEST 28a: AES3_A 96 kHz CS Byte0=0x11, Byte4=0x20 verified");
+
+   // 28b) 88.2 kHz (dbl=1, r44=1) + NCO_STEP_44K1 acceptance + AES3 Byte0=0x11, Byte4=0x28
+   spi_w32(REG_NCO_STEP, NCO_STEP_44K1);
+   spi_r32(REG_NCO_STEP, r);
+   check(r == NCO_STEP_44K1, "TEST 28b: REG_NCO_STEP accepts 44.1/88.2 kHz nominal step");
+   spi_w32(REG_NCO_STEP, 32'd125000000); // out of both bands -> must be ignored
+   spi_r32(REG_NCO_STEP, r);
+   check(r == NCO_STEP_44K1, "TEST 28b: REG_NCO_STEP rejects out-of-band step");
+   spi_w32(REG_TRI_CTRL, (32'd1 << 21) | (32'd1 << 20)); // dbl=1, r44=1
+   #30000;
+   for (f_i = 0; f_i < 5; f_i = f_i + 1) cs_b[f_i] = 8'd0;
+   bsr = 8'd0; prev_b = aes_ap; found = 1'b0;
+   for (bit_i = 0; bit_i < 30000 && !found; bit_i = bit_i + 1) begin
+    @(negedge pll_out); while (dut.phase[1:0] != 2'd1) @(negedge pll_out);
+    cur_b = aes_ap; ebit = cur_b ^ prev_b; prev_b = cur_b;
+    bsr = {bsr[6:0], ebit};
+    if (bsr == 8'h9C) found = 1'b1;
+   end
+   if (found) begin
+    for (f_i = 0; f_i < 40; f_i = f_i + 1) begin
+     if (f_i > 0) begin
+      for (hc_i = 0; hc_i < 72; hc_i = hc_i + 1) begin
+       @(negedge pll_out); while (dut.phase[1:0] != 2'd1) @(negedge pll_out);
+       prev_b = aes_ap;
+      end
+     end
+     word28 = 0;
+     for (hc_i = 0; hc_i < 56; hc_i = hc_i + 1) begin
+      @(negedge pll_out); while (dut.phase[1:0] != 2'd1) @(negedge pll_out);
+      cur_b = aes_ap; ebit = cur_b ^ prev_b; prev_b = cur_b;
+      if (hc_i[0]) word28[hc_i >> 1] = ebit;
+     end
+     cs_b[f_i >> 3][f_i[2:0]] = word28[26];
+    end
+   end
+   check(found && cs_b[0] == 8'h11 && cs_b[4] == 8'h28,
+         "TEST 28b: AES3_A 88.2 kHz CS Byte0=0x11, Byte4=0x28 verified");
+
+   // 28c) 44.1 kHz (dbl=0, r44=1): AES3 Byte0=0x51, Byte4=0x00, P16_A resumes
+   spi_w32(REG_TRI_CTRL, (32'd1 << 21)); // dbl=0, r44=1
+   #30000;
+   for (f_i = 0; f_i < 5; f_i = f_i + 1) cs_b[f_i] = 8'd0;
+   bsr = 8'd0; prev_b = aes_ap; found = 1'b0;
+   for (bit_i = 0; bit_i < 40000 && !found; bit_i = bit_i + 1) begin
+    @(negedge pll_out); while (dut.phase[2:0] != 3'd1) @(negedge pll_out);
+    cur_b = aes_ap; ebit = cur_b ^ prev_b; prev_b = cur_b;
+    bsr = {bsr[6:0], ebit};
+    if (bsr == 8'h9C) found = 1'b1;
+   end
+   if (found) begin
+    for (f_i = 0; f_i < 40; f_i = f_i + 1) begin
+     if (f_i > 0) begin
+      for (hc_i = 0; hc_i < 72; hc_i = hc_i + 1) begin
+       @(negedge pll_out); while (dut.phase[2:0] != 3'd1) @(negedge pll_out);
+       prev_b = aes_ap;
+      end
+     end
+     word28 = 0;
+     for (hc_i = 0; hc_i < 56; hc_i = hc_i + 1) begin
+      @(negedge pll_out); while (dut.phase[2:0] != 3'd1) @(negedge pll_out);
+      cur_b = aes_ap; ebit = cur_b ^ prev_b; prev_b = cur_b;
+      if (hc_i[0]) word28[hc_i >> 1] = ebit;
+     end
+     cs_b[f_i >> 3][f_i[2:0]] = word28[26];
+    end
+   end
+   check(found && cs_b[0] == 8'h51 && cs_b[4] == 8'h00,
+         "TEST 28c: AES3_A 44.1 kHz CS Byte0=0x51, Byte4=0x00 verified");
+   // Verify P16_A resumed active differential output at 44.1 kHz
+   check(p16_ap === ~p16_am, "TEST 28c: UltraNet P16_A active complementary output at 44.1 kHz");
+
+   spi_w32(REG_TRI_CTRL, 32'd0);
+   spi_w32(REG_NCO_STEP, NCO_STEP_NOMINAL);
+   $display("PASS [28] Multi-rate 96/88.2/44.1 kHz (2x TDM8/DL32 I2S, AES3 CS, ADAT/P16 gate, NCO44, AES50 lock) verified");
+  end
+
   if (errors == 0) begin
    $display("ALL 9 INTEGRATED FPGA TESTS PASSED");
-   $display("ALL 27 TRI-PROTOCOL + LEGACY + REGRESSION + STRESS FPGA TESTS PASSED");
+   $display("ALL 28 TRI-PROTOCOL + LEGACY + REGRESSION + STRESS FPGA TESTS PASSED");
   end else begin
    $display("INTEGRATED FPGA TESTS FAILED: %0d errors", errors);
    $fatal(1);

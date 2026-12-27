@@ -1,8 +1,12 @@
-// AES3 (IEC 60958-4 professional stereo): Byte 0 = 0x91 (Pro, PCM, No Emphasis, Locked, 48 kHz),
+// AES3 (IEC 60958-4 professional stereo):
+// Byte 0: 0x91 (48 kHz), 0x51 (44.1 kHz), 0x11 (extended rate in Byte 4).
 // Byte 1 = 0x02 (2ch stereo), Byte 2 = 0x2C (24-bit max & sample length).
+// Byte 4: 0x20 (96 kHz), 0x28 (88.2 kHz), 0x00 (44.1/48 kHz).
 module aes_tx(
  input clk,
  input [9:0] phase,
+ input dbl,
+ input r44,
  input [23:0] word_in,
  output reg line
 );
@@ -19,15 +23,25 @@ module aes_tx(
   end
  endfunction
 
- localparam [183:0] STAT = 184'h2c0291;
- localparam [191:0] CS   = {crcc(STAT), STAT};
+ localparam [183:0] STAT_48K  = 184'h00002c0291;
+ localparam [183:0] STAT_44K1 = 184'h00002c0251;
+ localparam [183:0] STAT_96K  = 184'h20002c0211;
+ localparam [183:0] STAT_88K2 = 184'h28002c0211;
+ localparam [191:0] CS_48K    = {crcc(STAT_48K),  STAT_48K};
+ localparam [191:0] CS_44K1   = {crcc(STAT_44K1), STAT_44K1};
+ localparam [191:0] CS_96K    = {crcc(STAT_96K),  STAT_96K};
+ localparam [191:0] CS_88K2   = {crcc(STAT_88K2), STAT_88K2};
+
  reg [7:0] frame = 0, pre = 0;
  reg [27:0] body = 0;
- wire [5:0] h = phase[8:3];
- wire [7:0] pattern = phase[9] ? 8'he4 : ((frame == 8'd0) ? 8'he8 : 8'he2);
- wire c = CS[frame];
+ wire       subframe = dbl ? phase[8]   : phase[9];
+ wire [5:0] h        = dbl ? phase[7:2] : phase[8:3];
+ wire       step     = dbl ? (phase[1:0] == 2'd0) : (phase[2:0] == 3'd0);
+ wire [7:0] pattern  = subframe ? 8'he4 : ((frame == 8'd0) ? 8'he8 : 8'he2);
+ wire       c        = dbl ? (r44 ? CS_88K2[frame] : CS_96K[frame])
+                           : (r44 ? CS_44K1[frame] : CS_48K[frame]);
 
- always @(posedge clk) if (phase[2:0] == 3'd0) begin
+ always @(posedge clk) if (step) begin
   if (h == 6'd0) begin
    line <= ~line;
    pre  <= (pattern ^ {8{line}}) << 1;
@@ -40,16 +54,17 @@ module aes_tx(
   end else begin
    line <= line ^ body[0];
    body <= body >> 1;
-   if (h == 6'd63 && phase[9]) frame <= (frame == 8'd191) ? 8'd0 : (frame + 8'd1);
+   if (h == 6'd63 && subframe) frame <= (frame == 8'd191) ? 8'd0 : (frame + 8'd1);
   end
  end
 endmodule
 
-// 8-channel UltraNet (P16) TX at 24.576 MHz biphase-mark rate (phase[0] of 49.152 MHz PLL_OUT).
+// 8-channel UltraNet (P16) TX at 512xFs biphase-mark rate (44.1 / 48 kHz only; disabled at 88.2 / 96 kHz).
 // Carries top 22 audio bits plus 2-bit channel-pair ID in LSBs, V=1, U=0, and 384-subframe CS.
 module ultranet_tx(
  input clk,
  input [9:0] phase,
+ input en,
  input [21:0] sample_in,
  output p16_p,
  output p16_m
@@ -70,41 +85,48 @@ module ultranet_tx(
              (frame_cnt == 9'd78) || (frame_cnt == 9'd79);
 
  always @(posedge clk) if (phase[0]) begin
-  if (out_buf[7]) biphase <= ~biphase;
-  parity <= (^data_in) ^ 1'b1 ^ cbit;
-
-  if (bc == 6'd3)
-   data_in <= {sample_in, ch_idx[2:1]};
-
-  if (bc == 6'd63) begin
-   frame_cnt <= next_frame;
-   out_buf <= (next_frame == 9'd0) ? 8'h9C : (frame_cnt[0] ? 8'h93 : 8'h96);
-  end else if (bc[2:0] == 3'd7) begin
-   case (bc[5:3])
-    3'd0: out_buf <= {1'b1, data_in[0],  1'b1, data_in[1],  1'b1, data_in[2],  1'b1, data_in[3]};
-    3'd1: out_buf <= {1'b1, data_in[4],  1'b1, data_in[5],  1'b1, data_in[6],  1'b1, data_in[7]};
-    3'd2: out_buf <= {1'b1, data_in[8],  1'b1, data_in[9],  1'b1, data_in[10], 1'b1, data_in[11]};
-    3'd3: out_buf <= {1'b1, data_in[12], 1'b1, data_in[13], 1'b1, data_in[14], 1'b1, data_in[15]};
-    3'd4: out_buf <= {1'b1, data_in[16], 1'b1, data_in[17], 1'b1, data_in[18], 1'b1, data_in[19]};
-    3'd5: out_buf <= {1'b1, data_in[20], 1'b1, data_in[21], 1'b1, data_in[22], 1'b1, data_in[23]};
-    3'd6: out_buf <= {1'b1, 1'b1,        1'b1, 1'b0,        1'b1, cbit,        1'b1, parity};
-    default: out_buf <= out_buf;
-   endcase
+  if (!en) begin
+   biphase   <= 1'b0;
+   frame_cnt <= 9'd0;
+   out_buf   <= 8'd0;
   end else begin
-   out_buf <= {out_buf[6:0], 1'b0};
+   if (out_buf[7]) biphase <= ~biphase;
+   parity <= (^data_in) ^ 1'b1 ^ cbit;
+
+   if (bc == 6'd3)
+    data_in <= {sample_in, ch_idx[2:1]};
+
+   if (bc == 6'd63) begin
+    frame_cnt <= next_frame;
+    out_buf <= (next_frame == 9'd0) ? 8'h9C : (frame_cnt[0] ? 8'h93 : 8'h96);
+   end else if (bc[2:0] == 3'd7) begin
+    case (bc[5:3])
+     3'd0: out_buf <= {1'b1, data_in[0],  1'b1, data_in[1],  1'b1, data_in[2],  1'b1, data_in[3]};
+     3'd1: out_buf <= {1'b1, data_in[4],  1'b1, data_in[5],  1'b1, data_in[6],  1'b1, data_in[7]};
+     3'd2: out_buf <= {1'b1, data_in[8],  1'b1, data_in[9],  1'b1, data_in[10], 1'b1, data_in[11]};
+     3'd3: out_buf <= {1'b1, data_in[12], 1'b1, data_in[13], 1'b1, data_in[14], 1'b1, data_in[15]};
+     3'd4: out_buf <= {1'b1, data_in[16], 1'b1, data_in[17], 1'b1, data_in[18], 1'b1, data_in[19]};
+     3'd5: out_buf <= {1'b1, data_in[20], 1'b1, data_in[21], 1'b1, data_in[22], 1'b1, data_in[23]};
+     3'd6: out_buf <= {1'b1, 1'b1,        1'b1, 1'b0,        1'b1, cbit,        1'b1, parity};
+     default: out_buf <= out_buf;
+    endcase
+   end else begin
+    out_buf <= {out_buf[6:0], 1'b0};
+   end
   end
  end
 
- assign p16_p = biphase;
- assign p16_m = ~biphase;
+ assign p16_p = en ?  biphase : 1'b0;
+ assign p16_m = en ? ~biphase : 1'b0;
 endmodule
 
 // DL32: eight stereo 24-bit I2S DAC links (ch 0..15) in parallel with S32 TDM8.
-// audio.sv writes ch 0..15 during phase 527..767. Snapshot right words at phase 511
-// (before overwrite) and left words at phase 1023 so L/R share the same sample frame.
+// 1x mode: audio writes ch 0..15 during phase 768..895; snapshot R at 511, L at 1023.
+// 2x mode: audio writes ch 0..15 during phase 256..383; snapshot R at 255, L at 511.
 module dl32_dac(
  input clk,
  input [9:0] phase,
+ input dbl,
  input mute,
  input we,
  input [4:0] ch,
@@ -114,9 +136,13 @@ module dl32_dac(
  output lrck,
  output reg [7:0] sd
 );
- assign mclk = phase[1]; // 12.288 MHz (256 fs)
- assign bclk = phase[3]; // 3.072 MHz (64 fs)
- assign lrck = phase[9]; // 48 kHz (L=0, R=1)
+ assign mclk = dbl ? phase[0] : phase[1]; // 256 fs
+ assign bclk = dbl ? phase[2] : phase[3]; // 64 fs
+ assign lrck = dbl ? phase[8] : phase[9]; // fs (L=0, R=1)
+
+ wire bclk_fall = dbl ? (&phase[2:0]) : (&phase[3:0]);
+ wire lrck_edge = dbl ? (&phase[7:0]) : (&phase[8:0]);
+ wire load_left = dbl ? phase[8]      : phase[9];
 
  reg [23:0] words[0:15], shift[0:7];
  integer lane;
@@ -132,14 +158,14 @@ module dl32_dac(
   end else if (we && !ch[4]) begin
    words[ch[3:0]] <= sample;
   end
-  // Update serial data on BCLK falling edges (&phase[3:0]). Standard I2S:
+  // Update serial data on BCLK falling edges. Standard I2S:
   // 1 BCLK dummy 0 after each LRCK edge, then 24-bit MSB-first, then 7 zero tail bits.
-  if (&phase[3:0]) begin
+  if (bclk_fall) begin
    for (lane = 0; lane < 8; lane = lane + 1) begin
-    sd[lane] <= (mute || &phase[8:0]) ? 1'b0 : shift[lane][23];
+    sd[lane] <= (mute || lrck_edge) ? 1'b0 : shift[lane][23];
     if (!mute) begin
-     if (&phase[8:0])
-      shift[lane] <= phase[9] ? words[2*lane] : words[2*lane+1];
+     if (lrck_edge)
+      shift[lane] <= load_left ? words[2*lane] : words[2*lane+1];
      else
       shift[lane] <= {shift[lane][22:0], 1'b0};
     end
@@ -151,6 +177,8 @@ endmodule
 module outputs(
  input clk,
  input [9:0] phase,
+ input dbl,
+ input r44,
  input bank,
  input we,
  input [4:0] ch,
@@ -185,19 +213,23 @@ module outputs(
 
  reg [23:0] r_left = 0, r_right = 0, r_adat2 = 0, r_aes_a = 0, r_aes_b = 0;
  reg [21:0] r_p16_a = 0, r_p16_b = 0;
- wire       wrap_bank    = (phase[9:2] == 8'hff) || (phase[9:2] == 8'hfe);
+
+ wire [2:0] da_slot      = dbl ? phase[8:6] : phase[9:7];
+ wire       da_step      = dbl ? (phase[0] == 1'b1) : (phase[1:0] == 2'd0);
+ wire       da_load      = dbl ? (phase[5:0] == 6'd63) : (phase[6:2] == 5'd0);
+ wire       wrap_bank    = dbl ? (phase[8:3] == 6'd63) : ((phase[9:2] == 8'hff) || (phase[9:2] == 8'hfe));
  wire       r_bank_next  = wrap_bank ? bank : ~bank;
- wire [2:0] next_da_slot = (phase[6:2] == 5'd31) ? (phase[9:7] + 3'd1) : phase[9:7];
- wire       next_aes_sub = ~phase[9];
+ wire [2:0] next_da_slot = (dbl ? (phase[5:2] == 4'd15) : (phase[6:2] == 5'd31)) ? (da_slot + 3'd1) : da_slot;
+ wire       next_aes_sub = dbl ? ~phase[8] : ~phase[9];
  wire [2:0] adat_ch_sel  = (bitno < 8'd16) ? 3'd0 : (chan + 3'd1);
  wire [4:0] adat_r_ch    = {2'b10, adat_ch_sel};
  wire [4:0] adat2_r_ch   = {2'b11, adat_ch_sel};
  wire [2:0] aes_group    = is_aes50 ? 3'b011 : 3'b110;
- wire       aes_slot     = (phase[8:3] == 6'd63);
- wire       p16_slot     = (phase[6:2] == 5'd0);
+ wire       aes_slot     = dbl ? (phase[7:3] == 5'd31) : (phase[8:3] == 6'd63);
+ wire       p16_slot     = !dbl && (phase[6:2] == 5'd0);
 
  // 4-phase registered BRAM read schedule (1-cycle latency: addr on slot k -> data latched on slot k+1).
- // Idle cycles on slot 0/1 fetch P16 mirror (0..15) and idle cycles on slot 2 fetch ADAT2 (24..31).
+ // Idle cycles on slot 0/1 fetch P16 mirror (0..15) in 1x mode and slot 2 fetches ADAT2 (24..31).
  reg [5:0] ram_raddr;
  always @* begin
   case (phase[1:0])
@@ -209,10 +241,10 @@ module outputs(
   endcase
  end
 
- aes_tx a(clk, phase, r_aes_a, aes_a);
- aes_tx b(clk, phase, r_aes_b, aes_b);
- ultranet_tx p16a(clk, phase, (mute_aud ? 22'd0 : (is_aes50 ? a50_p16_a : r_p16_a)), p16_a_p, p16_a_m);
- ultranet_tx p16b(clk, phase, (mute_aud ? 22'd0 : (is_aes50 ? a50_p16_b : r_p16_b)), p16_b_p, p16_b_m);
+ aes_tx a(clk, phase, dbl, r44, r_aes_a, aes_a);
+ aes_tx b(clk, phase, dbl, r44, r_aes_b, aes_b);
+ ultranet_tx p16a(clk, phase, !dbl, (mute_aud ? 22'd0 : (is_aes50 ? a50_p16_a : r_p16_a)), p16_a_p, p16_a_m);
+ ultranet_tx p16b(clk, phase, !dbl, (mute_aud ? 22'd0 : (is_aes50 ? a50_p16_b : r_p16_b)), p16_b_p, p16_b_m);
 
  always @(posedge clk) begin
   if (we) ram[{bank, ch}] <= sample;
@@ -232,8 +264,8 @@ module outputs(
    end
   endcase
 
-  if (phase[1:0] == 2'd0) begin
-   if (phase[6:2] == 5'd0) begin
+  if (da_step) begin
+   if (da_load) begin
     da <= {r_right[23], r_left[23]};
     lo <= r_left << 1;
     hi <= r_right << 1;
@@ -242,7 +274,14 @@ module outputs(
     lo <= lo << 1;
     hi <= hi << 1;
    end
-   // ADAT1_TX carries physical 16..23; ADAT2_TX carries physical 24..31 in AES50 mode, else 0.
+  end
+
+  // ADAT1_TX carries physical 16..23 at 44.1/48 kHz; ADAT2_TX carries 24..31 in AES50 (48 kHz).
+  // Both ADAT optical outputs are held quiet (0) in double-rate (88.2/96 kHz) modes.
+  if (dbl) begin
+   adat  <= 1'b0;
+   adat2 <= 1'b0;
+  end else if (phase[1:0] == 2'd0) begin
    if (bitno < 8'd16) begin
     chan <= 0; group_no <= 0; sub <= 0;
     if (bitno == 8'd10 || bitno == 8'd15) begin
