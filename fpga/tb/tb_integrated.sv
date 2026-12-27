@@ -726,27 +726,69 @@ module tb_integrated;
   check(r == 32'd1 && r2[15:12] == 4'd0, "Bad FCS counted and blocked from FIFO");
   $display("PASS [6] Bad FCS rejection verified");
 
-  // TEST 7: Beacon on Port B (beacon_port=1) with active_token -> arrives on Port A control FIFO
+  // TEST 7: Port B hardware beacon (SFD timestamp, 2-beacon sticky, w8/w9 activation, trans_state=5 guard)
   loop_ab = 1;
   spi_w32(REG_SHADOW_TOKEN, 32'hcafebabe);
   spi_w32(REG_BEACON_TRANS, 32'd2);
   spi_w32(REG_BEACON_VAL,   32'h12345678);
-  spi_w32(REG_ACT_CTRL, 32'd2); // swap immediately to promote shadow_token -> active_token
+  spi_w32(REG_ACT_CTRL, 32'd2);
   #45000;
   spi_r32(REG_ACTIVE_TOKEN, r);
   check(r == 32'hcafebabe, "Immediate bank swap promoted active_token");
-  // Fast-forward beat divider to trigger beacon on Port B immediately
+  // Beacon #1: beacon_en rising edge
   dut.media.div = 13'd4798;
-  spi_w32(REG_CTRL, 32'h000000fd); // beacon_en=1, vlan=0, beacon_port=1 (Port B), codec_nrst=1, Dual TX/RX
+  spi_w32(REG_CTRL, 32'h000000fd);
   #55000;
-  spi_w32(REG_CTRL, 32'h000000f8); // turn off beacon_en
   spi_r32(REG_RX_CTRL, r);
-  check(r[15:12] == 4'd1 && r[11] == 1'b0 && r[10:0] == 11'd84, "Port B beacon received on Port A control FIFO");
+  check(r[15:12] == 4'd1 && r[11] == 1'b0 && r[10:0] == 11'd84, "Port B beacon #1 received on Port A control FIFO");
   spi_read_ctrl_rx(84);
-  r2 = {rx_frame[67], rx_frame[66], rx_frame[65], rx_frame[64]};
-  check(r2 == 32'hcafebabe, "Beacon carries active_token");
-  spi_w32(REG_RX_CTRL, 32'd1); // pop
-  $display("PASS [7] Selectable Port B hardware beacon verified");
+  check({rx_frame[59], rx_frame[58], rx_frame[57], rx_frame[56]} == 32'd1, "Beacon #1 carries sticky=1");
+  check({rx_frame[67], rx_frame[66], rx_frame[65], rx_frame[64]} == 32'hcafebabe, "Beacon #1 carries active_token");
+  check({rx_frame[71], rx_frame[70], rx_frame[69], rx_frame[68]} == 32'd0, "Beacon #1 idle next_token=0");
+  check({rx_frame[75], rx_frame[74], rx_frame[73], rx_frame[72]} == 32'd1, "Beacon #1 idle activation_at=1");
+  check({rx_frame[79], rx_frame[78], rx_frame[77], rx_frame[76]} == 32'd2, "Beacon #1 transition_state=2");
+  check({rx_frame[83], rx_frame[82], rx_frame[81], rx_frame[80]} == 32'h12345678, "Beacon #1 transition_value");
+  spi_w32(REG_RX_CTRL, 32'd1);
+
+  // Beacon #2: armed future activation
+  spi_r32(REG_ST_NOW, r);
+  r2 = r + 32'd2048;
+  spi_w32(REG_SHADOW_TOKEN, 32'hbeefa122);
+  spi_w32(REG_ACT_ST, r2);
+  spi_w32(REG_ACT_CTRL, 32'd1);
+  spi_w32(REG_BEACON_TRANS, 32'd5);
+  spi_w32(REG_BEACON_VAL, r2);
+  dut.media.div = 13'd4798;
+  #55000;
+  spi_r32(REG_RX_CTRL, r);
+  check(r[15:12] == 4'd1 && r[11] == 1'b0 && r[10:0] == 11'd84, "Port B beacon #2 received on Port A control FIFO");
+  spi_read_ctrl_rx(84);
+  check({rx_frame[59], rx_frame[58], rx_frame[57], rx_frame[56]} == 32'd1, "Beacon #2 carries sticky=1");
+  check({rx_frame[67], rx_frame[66], rx_frame[65], rx_frame[64]} == 32'hcafebabe, "Beacon #2 keeps active_token");
+  check({rx_frame[71], rx_frame[70], rx_frame[69], rx_frame[68]} == 32'hbeefa122, "Beacon #2 carries w8 next_token");
+  check({rx_frame[75], rx_frame[74], rx_frame[73], rx_frame[72]} == r2, "Beacon #2 carries w9 activation_at");
+  check({rx_frame[79], rx_frame[78], rx_frame[77], rx_frame[76]} == 32'd5, "Beacon #2 transition_state=5");
+  check({rx_frame[83], rx_frame[82], rx_frame[81], rx_frame[80]} == r2, "Beacon #2 transition_value=act_st");
+  spi_w32(REG_RX_CTRL, 32'd1);
+
+  // Beacon #3: disarmed while trans_state == 5
+  spi_w32(REG_ACT_CTRL, 32'd0);
+  dut.media.div = 13'd4798;
+  #55000;
+  spi_w32(REG_CTRL, 32'h000000f8);
+  spi_r32(REG_RX_CTRL, r);
+  check(r[15:12] == 4'd1 && r[11] == 1'b0 && r[10:0] == 11'd84, "Port B beacon #3 received on Port A control FIFO");
+  spi_read_ctrl_rx(84);
+  check({rx_frame[59], rx_frame[58], rx_frame[57], rx_frame[56]} == 32'd0, "Beacon #3 clears sticky=0");
+  check({rx_frame[71], rx_frame[70], rx_frame[69], rx_frame[68]} == 32'd0, "Beacon #3 clears w8 next_token");
+  check({rx_frame[75], rx_frame[74], rx_frame[73], rx_frame[72]} == 32'd1, "Beacon #3 resets w9 activation_at=1");
+  check({rx_frame[79], rx_frame[78], rx_frame[77], rx_frame[76]} == 32'd0, "Beacon #3 guards stale trans_state=5 -> 0");
+  check({rx_frame[83], rx_frame[82], rx_frame[81], rx_frame[80]} == 32'd1, "Beacon #3 guards stale trans_value -> 1");
+  spi_w32(REG_RX_CTRL, 32'd1);
+  spi_w32(REG_SHADOW_TOKEN, 32'hcafebabe);
+  spi_w32(REG_BEACON_TRANS, 32'd0);
+  spi_w32(REG_BEACON_VAL, 32'd1);
+  $display("PASS [7] Selectable Port B hardware beacon (sticky, w8/w9, anti-tear) verified");
 
   // TEST 8: ACT_ST bank swap, non-contiguous ch_map across word boundary, Q4.20 gain, and 68-slot meters.
   // Shadow bank TX stream 0 on Port A: fpp=8 (mode 0), 6 channels, ch_map = [0, 7, 15, 31, 0xFF, 3]

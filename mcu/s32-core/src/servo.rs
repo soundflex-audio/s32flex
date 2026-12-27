@@ -209,6 +209,15 @@ impl ClockServo {
         self.outlier_run = 0;
     }
 
+    /// Shift the tracked master sample-time origin by `delta_samples` after a calibrated
+    /// `load_sample_time` step, preserving the exact sub-sample tick reference, mode, and
+    /// frequency integrator.
+    pub fn shift_reference_samples(&mut self, delta_samples: i32) {
+        if self.mode != ServoMode::Internal && self.reference.is_some() {
+            self.last_st = self.last_st.wrapping_add(delta_samples as u32);
+        }
+    }
+
     pub fn on_master_beacon(&mut self, arrival_tick: u64, master_st: u32) -> BeaconOutcome {
         match self.mode {
             ServoMode::Internal => return BeaconOutcome::Ignored,

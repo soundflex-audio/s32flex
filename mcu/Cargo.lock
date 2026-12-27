@@ -182,7 +182,7 @@ checksum = "388a1df253eca08550bef6c72392cfe7c30914bf41df5269b68cbd6ff8f570a3"
 [[package]]
 name = "soundflex-devices"
 version = "0.1.0"
-source = "git+https://github.com/soundflex-audio/soundflex.git?branch=main#893f080f1a219583fd6c85015e247a8272e1bf98"
+source = "git+https://github.com/soundflex-audio/soundflex.git?branch=main#cd64060ecb2832fda55cd30c5de05433843abda9"
 dependencies = [
  "soundflex-protocol",
 ]
@@ -190,7 +190,7 @@ dependencies = [
 [[package]]
 name = "soundflex-protocol"
 version = "0.1.0"
-source = "git+https://github.com/soundflex-audio/soundflex.git?branch=main#893f080f1a219583fd6c85015e247a8272e1bf98"
+source = "git+https://github.com/soundflex-audio/soundflex.git?branch=main#cd64060ecb2832fda55cd30c5de05433843abda9"
 
 [[package]]
 name = "stable_deref_trait"

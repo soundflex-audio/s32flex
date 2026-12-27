@@ -565,3 +565,193 @@ fn reg_fpga_register_serialization_mdio_and_preamp_bitmap() {
     assert_eq!(img_off[1] & 1, 0);
     assert_ne!(img_on[1] & 1, 0);
 }
+
+#[test]
+fn multi_io_clock_hw_anchor_tx_gate_and_bcorr() {
+    use soundflex_protocol::clock::{
+        decode_sync_03_body, encode_sync_03_payload, encode_sync_beacon_payload,
+    };
+    use soundflex_protocol::control::SyncBeacon;
+    use soundflex_protocol::eth::encode_eth_frame;
+
+    let mut app = S32App::new_const();
+    let mut fpga = MockFpga::new();
+    let mut board = MockBoard::new();
+    app.init(DsproS32::new(OUR_MAC), OUR_MAC, &mut fpga, &mut board);
+
+    // 1. Unlocked slave gates SoundGrid TX streams.
+    let mut cm_body = Vec::new();
+    cm_body.extend_from_slice(&SGS_MAC.0);
+    cm_body.extend_from_slice(&[1, 3]);
+    cm_body.extend_from_slice(&48_000u32.to_le_bytes());
+    cm_body.extend_from_slice(&0u32.to_le_bytes());
+    fpga.push_rx(
+        Port::A,
+        make_frame(CTRL_MAC, OUR_MAC, ctrl_hdr(SVC_CLOCK, SVC_VER_CLOCK, OP_CLOCK_ANNOUNCE_MASTER, 20), &cm_body),
+    );
+    app.poll(&mut fpga, &mut board);
+    assert!(!app.node().is_clock_master());
+    assert!(!app.node().is_clock_locked());
+
+    let tok = 0x55AA_1234u32;
+    let cfg_body = build_set_config_body(tok);
+    fpga.push_rx(
+        Port::A,
+        make_frame(CTRL_MAC, OUR_MAC, ctrl_hdr(SVC_STREAM, SVC_VER_STREAM, OP_STREAM_SET_CONFIG, 21), &cfg_body),
+    );
+    app.poll(&mut fpga, &mut board);
+    assert!(
+        !fpga.tx_streams[0].enable,
+        "Slave SoundGrid TX streams must be gated off while unlocked"
+    );
+
+    // 2. Beacon phase jam re-anchors ClockEngine to the master's sample_time.
+    let master_beacon_st: u32 = 2_581_990_000;
+    let mut bbuf = [0u8; 96];
+    let blen = encode_sync_beacon_payload(
+        &SyncBeacon {
+            sample_time: master_beacon_st,
+            sample_rate: 48_000,
+            config_token: tok,
+            ..SyncBeacon::default()
+        },
+        &mut bbuf,
+    )
+    .unwrap();
+    let mut eth_b = vec![0u8; 256];
+    let elen = encode_eth_frame(SGS_MAC, Mac::BROADCAST, None, &bbuf[..blen], &mut eth_b).unwrap();
+    eth_b.truncate(elen);
+    fpga.push_rx(Port::A, eth_b);
+    app.poll(&mut fpga, &mut board);
+    assert_eq!(fpga.st, master_beacon_st);
+
+    fpga.tx_sent.clear();
+    fpga.push_rx(
+        Port::A,
+        make_frame(CTRL_MAC, OUR_MAC, ctrl_hdr(SVC_CLOCK, SVC_VER_CLOCK, OP_CLOCK_GET_STATUS, 22), &[]),
+    );
+    app.poll(&mut fpga, &mut board);
+    let st_rep = find_reply(&fpga, 22);
+    let reported_st = u32::from_le_bytes(st_rep[36..40].try_into().unwrap());
+    assert!(
+        (reported_st.wrapping_sub(master_beacon_st) as i32).abs() <= 4,
+        "reported_st={reported_st} diverged from jammed master_beacon_st={master_beacon_st}"
+    );
+
+    // 3. 10-round sync.unicast/sync.03 with a +12 sample master beacon lag: recovers offset,
+    //    enables TX on lock, and keeps the next master beacon phase-aligned with zero extra jam.
+    let beacon_lag: i32 = 12;
+    let base_tick = fpga.tick;
+    for round in 1..=10u64 {
+        fpga.tick = base_tick + round * TICKS_PER_100MS;
+        fpga.st = master_beacon_st.wrapping_add((round * 4800) as u32);
+        fpga.tx_sent.clear();
+        app.poll(&mut fpga, &mut board);
+
+        let uni = fpga.tx_sent.iter().find_map(|(_, f)| {
+            let e = parse_eth_frame(f)?;
+            let h = CommonHeader::decode(e.payload)?;
+            (h.src_port == SVC_SYNC && h.opcode == OP_SYNC_UNICAST)
+                .then(|| u32::from_le_bytes(e.payload[HEADER_LEN..HEADER_LEN + 4].try_into().unwrap()))
+        });
+        let t1 = uni.expect("slave emits sync.unicast");
+        assert!(
+            (t1.wrapping_sub(fpga.st) as i32).abs() <= 2,
+            "sync.unicast t1={t1} must track jammed hardware st={}",
+            fpga.st
+        );
+
+        // Simulated link: 2-sample one-way delay + 1-sample master turnaround (d14=5, d23=1 => rtt=4).
+        let t2 = t1.wrapping_add((beacon_lag + 2) as u32);
+        let t3 = t2.wrapping_add(1);
+        let mut s03 = [0u8; 96];
+        let slen = encode_sync_03_payload(t1, t2, t3, &mut s03).unwrap();
+        let mut eth_s03 = vec![0u8; 256];
+        let elen = encode_eth_frame(SGS_MAC, OUR_MAC, None, &s03[..slen], &mut eth_s03).unwrap();
+        eth_s03.truncate(elen);
+        fpga.tick += 5 * 1024;
+        fpga.st = fpga.st.wrapping_add(5);
+        fpga.push_rx(Port::A, eth_s03);
+        app.poll(&mut fpga, &mut board);
+    }
+
+    assert!(app.node().is_clock_locked());
+    assert_eq!(
+        app.beacon_corr_samples(),
+        beacon_lag,
+        "RTT calibration must recover +12 sample beacon lag"
+    );
+    assert!(
+        fpga.tx_streams[0].enable,
+        "Slave SoundGrid TX stream must enable once clock locks"
+    );
+
+    let jams_after_lock = app.stats.phase_jams;
+    fpga.tick = base_tick + 11 * TICKS_PER_100MS;
+    let blen = encode_sync_beacon_payload(
+        &SyncBeacon {
+            sample_time: master_beacon_st.wrapping_add(11 * 4800),
+            sample_rate: 48_000,
+            config_token: tok,
+            ..SyncBeacon::default()
+        },
+        &mut bbuf,
+    )
+    .unwrap();
+    let mut eth_b2 = vec![0u8; 256];
+    let elen = encode_eth_frame(SGS_MAC, Mac::BROADCAST, None, &bbuf[..blen], &mut eth_b2).unwrap();
+    eth_b2.truncate(elen);
+    fpga.push_rx(Port::A, eth_b2);
+    app.poll(&mut fpga, &mut board);
+    assert_eq!(app.stats.phase_jams, jams_after_lock);
+    assert_eq!(app.servo.last_error_ticks(), 0);
+
+    // 4. Master promotion clears bcorr; sync.03 anchors t2 to live fpga.st and echoes cookies.
+    let mut self_cm = Vec::new();
+    self_cm.extend_from_slice(&OUR_MAC.0);
+    self_cm.extend_from_slice(&[1, 2]);
+    self_cm.extend_from_slice(&48_000u32.to_le_bytes());
+    self_cm.extend_from_slice(&1u32.to_le_bytes());
+    fpga.st = 0x4455_6600;
+    fpga.push_rx(
+        Port::A,
+        make_frame(CTRL_MAC, OUR_MAC, ctrl_hdr(SVC_CLOCK, SVC_VER_CLOCK, OP_CLOCK_ANNOUNCE_MASTER, 23), &self_cm),
+    );
+    app.poll(&mut fpga, &mut board);
+    assert!(app.node().is_clock_master());
+    assert_eq!(app.beacon_corr_samples(), 0);
+
+    fpga.st = 0x4455_9900;
+    let sync_hdr = CommonHeader {
+        proto_version: PROTO_VERSION,
+        context_id: 3,
+        service_version: SVC_VER_SYNC,
+        src_port: SVC_SYNC,
+        dst_port: SVC_SYNC,
+        opcode: OP_SYNC_UNICAST,
+        msg_class: 0x09,
+        reserved: 0,
+        cookie_a: 0xDEAD_BEEF,
+        cookie_b: 0x1357_9BDF,
+    };
+    let mut s_body = [0u8; 20];
+    s_body[0..4].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    fpga.tx_sent.clear();
+    fpga.push_rx(Port::A, make_frame(SGS_MAC, OUR_MAC, sync_hdr, &s_body));
+    app.poll(&mut fpga, &mut board);
+    let (_, raw_s03) = fpga
+        .tx_sent
+        .iter()
+        .find(|(_, f)| {
+            parse_eth_frame(f)
+                .and_then(|e| CommonHeader::decode(e.payload))
+                .is_some_and(|h| h.src_port == SVC_SYNC && h.opcode == OP_SYNC_03)
+        })
+        .expect("sync.03 reply emitted");
+    let eth = parse_eth_frame(raw_s03).unwrap();
+    let rhdr = CommonHeader::decode(eth.payload).unwrap();
+    assert_eq!(rhdr.cookie_a, 0xDEAD_BEEF);
+    assert_eq!(rhdr.cookie_b, 0x1357_9BDF);
+    let rbody = decode_sync_03_body(&eth.payload[HEADER_LEN..]).unwrap();
+    assert_eq!(rbody.t2, 0x4455_9900);
+}

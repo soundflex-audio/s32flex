@@ -28,7 +28,8 @@ use soundflex_protocol::clock::ClockEvent;
 use soundflex_protocol::control::{SyncBeacon, ROUTED_RX_FLAGS};
 use soundflex_protocol::eth::{parse_eth_frame, Mac, ETH_HEADER_LEN, ETH_VLAN_HEADER_LEN};
 use soundflex_protocol::header::{
-    CommonHeader, HEADER_LEN, OP_CLOCK_PROPERTY, OP_SYNC_03, OP_SYNC_BEACON, SVC_CLOCK, SVC_SYNC,
+    CommonHeader, HEADER_LEN, OP_CLOCK_PROPERTY, OP_SYNC_03, OP_SYNC_BEACON, OP_SYNC_UNICAST,
+    SVC_CLOCK, SVC_SYNC,
 };
 use soundflex_protocol::node::{NodeCore, NodeEvent, TxFrame};
 use soundflex_protocol::tunnel::{IoControlBackend, IoControlCommand};
@@ -321,6 +322,11 @@ pub struct S32App {
     pll_fault_until_ms: Option<u32>,
     last_a50_fresh_ok: bool,
     last_pll_locked: bool,
+    beacon_corr_samples: i32,
+    sync_best_rtt: i32,
+    sync_best_offset: i32,
+    sync_good_samples: u8,
+    last_sync_us: u64,
     pub stats: Stats,
 }
 
@@ -379,6 +385,11 @@ impl S32App {
             pll_fault_until_ms: None,
             last_a50_fresh_ok: false,
             last_pll_locked: true,
+            beacon_corr_samples: 0,
+            sync_best_rtt: i32::MAX,
+            sync_best_offset: 0,
+            sync_good_samples: 0,
+            last_sync_us: u64::MAX,
             stats: Stats {
                 rx_frames: 0,
                 tx_frames: 0,
@@ -413,6 +424,40 @@ impl S32App {
     }
     pub fn mute_state(&self) -> MuteState {
         self.mute
+    }
+    pub const fn beacon_corr_samples(&self) -> i32 {
+        self.beacon_corr_samples
+    }
+    fn reset_beacon_cal(&mut self) {
+        self.beacon_corr_samples = 0;
+        self.sync_best_rtt = i32::MAX;
+        self.sync_best_offset = 0;
+        self.sync_good_samples = 0;
+        self.last_sync_us = u64::MAX;
+    }
+    fn sync_clock_to_hw<F: FpgaPort>(&mut self, fpga: &mut F) {
+        let (tick, st) = fpga.tick_and_st();
+        let us = self.clock.advance(tick);
+        self.node.clock_mut().sync_hardware_sample_time(us, st);
+    }
+    fn sync_clock_to_hw_at<F: FpgaPort>(&mut self, ts_tick: u64, fpga: &mut F) {
+        let (now_tick, now_st) = fpga.tick_and_st();
+        let _ = self.clock.advance(now_tick);
+        let dt_ticks = now_tick.wrapping_sub(ts_tick);
+        if dt_ticks < (1u64 << 31) {
+            let tps: u64 = if matches!(self.sample_rate_hz, 88_200 | 96_000) {
+                512
+            } else {
+                1024
+            };
+            let back_samples = ((dt_ticks + (tps / 2)) / tps) as u32;
+            let st_at_rx = now_st.wrapping_sub(back_samples);
+            let rx_us = self.clock.us_at(ts_tick);
+            self.node.clock_mut().sync_hardware_sample_time(rx_us, st_at_rx);
+        } else {
+            let us = self.clock.us_at(now_tick);
+            self.node.clock_mut().sync_hardware_sample_time(us, now_st);
+        }
     }
     pub fn poll_status_leds<F: FpgaPort>(&mut self, now_ms: u32, fpga: &mut F) -> u32 {
         let fault_hold = if let Some(until) = self.pll_fault_until_ms {
@@ -454,7 +499,8 @@ impl S32App {
         let now_us = self.clock.advance(tick);
         self.last_100ms_tick = tick;
         self.node.use_device(&dev, now_us);
-        self.node.clock_mut().set_local_sample_time(now_us, st);
+        self.node.clock_mut().sync_hardware_sample_time(now_us, st);
+        self.reset_beacon_cal();
         self.dev = Some(dev);
         self.servo = ClockServo::new();
         self.servo_master = None;
@@ -699,6 +745,8 @@ impl S32App {
         self.smart_port.set_aes50_allowed(rate == 48_000);
         fpga.set_nco_step(self.servo.step());
         self.stats.nco_writes += 1;
+        self.reset_beacon_cal();
+        self.sync_clock_to_hw(fpga);
         self.write_tri_ctrl(fpga, true);
         self.streams_dirty = true;
         self.aes67_shadow_dirty = true;
@@ -1174,9 +1222,9 @@ impl S32App {
         let Some(eth) = parse_eth_frame(frame) else {
             return;
         };
-        let Some(dev) = self.dev.as_mut() else {
+        if self.dev.is_none() {
             return;
-        };
+        }
 
         if let Some((pid, flags)) = tunnel_request(eth.payload) {
             if DsproS32::wants_meters(pid, flags) {
@@ -1188,6 +1236,7 @@ impl S32App {
             }
         }
 
+        let sync_op = sync_opcode(eth.payload);
         if sg_clock {
             if let Some((st, beacon_rate)) = beacon_sample_time_and_rate(eth.payload) {
                 let rate_ok = beacon_rate == 0 || beacon_rate == self.sample_rate_hz;
@@ -1195,9 +1244,12 @@ impl S32App {
                     && !self.node.is_clock_master()
                     && self.node.clock_master().map(|m| m.mac) == Some(eth.src);
                 if from_master {
-                    match self.servo.on_master_beacon(ts_tick, st) {
+                    let st_adj = st.wrapping_add(self.beacon_corr_samples as u32);
+                    match self.servo.on_master_beacon(ts_tick, st_adj) {
                         BeaconOutcome::Referenced | BeaconOutcome::Rejam => {
-                            fpga.load_sample_time(ts_tick, st);
+                            fpga.load_sample_time(ts_tick, st_adj);
+                            let rx_us = self.clock.us_at(ts_tick);
+                            self.node.clock_mut().sync_hardware_sample_time(rx_us, st_adj);
                             self.stats.phase_jams += 1;
                         }
                         BeaconOutcome::Step(s) => {
@@ -1212,6 +1264,18 @@ impl S32App {
             }
         }
 
+        if sync_op == Some(OP_SYNC_UNICAST) && self.node.is_clock_master() {
+            self.sync_clock_to_hw_at(ts_tick, fpga);
+        }
+
+        let frame = &self.rx_buf[..len];
+        let Some(eth) = parse_eth_frame(frame) else {
+            return;
+        };
+        let Some(dev) = self.dev.as_mut() else {
+            return;
+        };
+
         let at_us = self.clock.us_at(ts_tick);
         let mut emit = Emit {
             fpga: &mut *fpga,
@@ -1225,6 +1289,25 @@ impl S32App {
         let ev = self
             .node
             .handle_frame_for(&eth, at_us, dev, &mut self.backend, |tx| emit.send(tx));
+
+        if sg_clock && sync_op == Some(OP_SYNC_03) && !self.node.is_clock_master() {
+            if let Some(m) = self.node.clock().last_sync_measurement() {
+                if m.at_us != self.last_sync_us {
+                    self.last_sync_us = m.at_us;
+                    if (0..=48).contains(&m.rtt_samples) {
+                        let off = m.est_master_st.wrapping_sub(m.t4) as i32;
+                        if off.abs() <= 128 {
+                            self.sync_good_samples = self.sync_good_samples.saturating_add(1);
+                            if m.rtt_samples < self.sync_best_rtt {
+                                self.sync_best_rtt = m.rtt_samples;
+                                self.sync_best_offset = off;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         self.on_event(ev, fpga);
     }
 
@@ -1409,26 +1492,50 @@ impl S32App {
             || (self.config_store.applied().primary_proto == PrimaryProto::SoundGrid
                 && self.config_store.applied().clock_mode == ClockMode::Auto);
         match ev {
-            Some(NodeEvent::Clock(ClockEvent::PromotedToMaster { .. })) if sg_clock => {
-                if self.servo.mode() != ServoMode::Internal {
+            Some(NodeEvent::Clock(ClockEvent::PromotedToMaster { .. })) => {
+                if sg_clock && self.servo.mode() != ServoMode::Internal {
                     self.servo.enter_internal();
                 }
                 self.servo_master = Some(self.mac);
+                self.reset_beacon_cal();
+                self.sync_clock_to_hw(fpga);
+                self.streams_dirty = true;
             }
             Some(NodeEvent::Clock(
                 ClockEvent::MasterAnnounced { master, .. }
                 | ClockEvent::StoodDown { new_master: master, .. },
-            )) if sg_clock => {
+            )) => {
                 let same = self.servo_master == Some(master.mac)
-                    && self.servo.mode() != ServoMode::Internal;
-                if !same {
+                    && (!sg_clock || self.servo.mode() != ServoMode::Internal);
+                if sg_clock && !same {
                     self.servo.enter_soe();
+                }
+                if !same {
                     self.servo_master = Some(master.mac);
+                    self.reset_beacon_cal();
+                    self.streams_dirty = true;
                 }
                 if self.beacon_cfg.enable {
                     self.beacon_cfg.enable = false;
                     fpga.set_beacon(self.beacon_cfg);
                 }
+            }
+            Some(NodeEvent::Clock(ClockEvent::Locked { .. })) => {
+                if sg_clock && self.sync_good_samples >= 3 && self.sync_best_offset.abs() >= 2 {
+                    let next_corr = (self.beacon_corr_samples + self.sync_best_offset).clamp(-128, 128);
+                    let delta = next_corr - self.beacon_corr_samples;
+                    if delta != 0 {
+                        self.beacon_corr_samples = next_corr;
+                        let (tk, cur_st) = fpga.tick_and_st();
+                        let adj_st = cur_st.wrapping_add(delta as u32);
+                        fpga.load_sample_time(tk, adj_st);
+                        let us = self.clock.advance(tk);
+                        self.node.clock_mut().sync_hardware_sample_time(us, adj_st);
+                        self.servo.shift_reference_samples(delta);
+                        self.stats.phase_jams += 1;
+                    }
+                }
+                self.streams_dirty = true;
             }
             Some(NodeEvent::Clock(ClockEvent::MasterLost { .. })) if sg_clock => {
                 if let Some(s) = self.servo.on_master_lost() {
@@ -1499,6 +1606,11 @@ impl S32App {
                 || (!self.tri_capable && self.programmed_activation.is_some());
             let allow_sg_rx = !self.tri_capable
                 || self.config_store.applied().primary_proto == PrimaryProto::SoundGrid;
+            let allow_sg_tx = !allow_sg_rx
+                || (self.tri_capable && self.config_store.applied().clock_mode == ClockMode::Internal)
+                || self.node.clock_master().is_none()
+                || self.node.is_clock_master()
+                || self.node.is_clock_locked();
 
             match self.node.active_config() {
                 Some(cfg) => {
@@ -1511,21 +1623,23 @@ impl S32App {
                     self.plan =
                         sched::plan_with_ctx(cfg.tx_streams(), sched_rate, ctx, Some(&prev_pins));
                     let mut used = [false; HW_TX_STREAMS];
-                    for (i, s) in cfg.tx_streams().iter().enumerate() {
-                        if let Assign::Port { port, slot } = self.plan.assign[i] {
-                            let mut e = HwTxStream::DISABLED;
-                            e.enable = true;
-                            e.port = port;
-                            e.dst_mac = s.dst_mac.0;
-                            e.dst_stream_id = s.dst_stream_id;
-                            e.fpp = s.fpp;
-                            let chs = s.channels();
-                            e.ch_count = chs.len().min(MAX_STREAM_MAP) as u8;
-                            for (c, &ch) in chs.iter().take(MAX_STREAM_MAP).enumerate() {
-                                e.ch_map[c] = DsproS32::tx_to_physical(ch);
+                    if allow_sg_tx {
+                        for (i, s) in cfg.tx_streams().iter().enumerate() {
+                            if let Assign::Port { port, slot } = self.plan.assign[i] {
+                                let mut e = HwTxStream::DISABLED;
+                                e.enable = true;
+                                e.port = port;
+                                e.dst_mac = s.dst_mac.0;
+                                e.dst_stream_id = s.dst_stream_id;
+                                e.fpp = s.fpp;
+                                let chs = s.channels();
+                                e.ch_count = chs.len().min(MAX_STREAM_MAP) as u8;
+                                for (c, &ch) in chs.iter().take(MAX_STREAM_MAP).enumerate() {
+                                    e.ch_map[c] = DsproS32::tx_to_physical(ch);
+                                }
+                                fpga.write_tx_stream(usize::from(slot), &e);
+                                used[usize::from(slot)] = true;
                             }
-                            fpga.write_tx_stream(usize::from(slot), &e);
-                            used[usize::from(slot)] = true;
                         }
                     }
                     for (slot, u) in used.iter().enumerate() {
