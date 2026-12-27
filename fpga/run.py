@@ -171,7 +171,7 @@ def synth():
     top_json = json.loads((BUILD / "top.json").read_text(encoding="utf-8"))
     lpf_raw = (ROOT / "board.lpf").read_text(encoding="utf-8")
     clk50_net = find_clk50_net(top_json)
-    resolved = re.sub(r'CLKNET\s+"[^"]+"', f'CLKNET "{clk50_net}"', lpf_raw)
+    resolved = re.sub(r'CLKNET\s+"clk_50MHz"', f'CLKNET "{clk50_net}"', lpf_raw)
     resolved += f'\nFREQUENCY NET "{clk50_net}" 50.000000 MHz ;\n'
     (BUILD / "resolved.lpf").write_text(resolved, encoding="utf-8")
 

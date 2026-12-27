@@ -363,8 +363,8 @@ endmodule
 
 module pads(
  input clk,
- input [2:0] pinrx,
- output [2:0] rx,
+ input [3:0] pinrx,
+ output [3:0] rx,
  input [2:0] tx,
  output [2:0] pintx,
  output refclk
@@ -372,8 +372,10 @@ module pads(
  ODDRX1F forward(.SCLK(clk), .RST(1'b0), .D0(1'b0), .D1(1'b1), .Q(refclk));
  genvar i;
  generate
-  for (i = 0; i < 3; i = i + 1) begin : io
+  for (i = 0; i < 4; i = i + 1) begin : rx_io
    IDDRX1F capture(.SCLK(clk), .RST(1'b0), .D(pinrx[i]), .Q0(), .Q1(rx[i]));
+  end
+  for (i = 0; i < 3; i = i + 1) begin : tx_io
    ODDRX1F launch(.SCLK(clk), .RST(1'b0), .D0(tx[i]), .D1(tx[i]), .Q(pintx[i]));
   end
  endgenerate

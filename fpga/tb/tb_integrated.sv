@@ -64,6 +64,7 @@ module tb_integrated;
  wire [7:0] dl_data;
  wire p16_ap, p16_am, p16_bp, p16_bm;
  wire aes_ap, aes_am, aes_bp, aes_bm, adat1, adat2;
+ wire [3:0] stock_hi;
  wire phy_rst_n, phy_mdc;
  tri1 phy_mdio;
  reg  mdio_drv_en = 0, mdio_drv_val = 0;
@@ -74,8 +75,8 @@ module tb_integrated;
  reg  loop_ab = 0; // 1 = cross-connect Port A TX -> Port B RX and Port B TX -> Port A RX
  reg  loop_aa = 0; // 1 = loop Port A TX -> Port A RX
  reg  loop_bb = 0; // 1 = loop Port B TX -> Port B RX
- reg  inj_a_en = 0; reg [2:0] inj_a = 0;
- reg  inj_b_en = 0; reg [2:0] inj_b = 0;
+ reg  inj_a_en = 0; reg [2:0] inj_a = 0; reg inj_a_er = 0;
+ reg  inj_b_en = 0; reg [2:0] inj_b = 0; reg inj_b_er = 0;
 
  wire a_crs = inj_a_en ? inj_a[2] : (loop_aa ? a_txen : (loop_ab ? b_txen : 1'b0));
  wire a_rx0 = inj_a_en ? inj_a[0] : (loop_aa ? a_txd0 : (loop_ab ? b_txd0 : 1'b0));
@@ -98,14 +99,14 @@ module tb_integrated;
   .DL_MCLK(dl_mclk), .DL_BCLK(dl_bclk), .DL_LRCK(dl_lrck), .DL_DATA(dl_data),
   .P16_A_TXP(p16_ap), .P16_A_TXM(p16_am), .P16_B_TXP(p16_bp), .P16_B_TXM(p16_bm),
   .AES3_A_TXP(aes_ap), .AES3_A_TXM(aes_am), .AES3_B_TXP(aes_bp), .AES3_B_TXM(aes_bm),
-  .ADAT1_TX(adat1), .ADAT2_TX(adat2),
+  .ADAT1_TX(adat1), .ADAT2_TX(adat2), .STOCK_HI(stock_hi),
   .phy_rst_n_out(phy_rst_n), .phy_mdc_out(phy_mdc), .phy_mdio(phy_mdio),
   .aes50a_rmii_clk_out(a_clk), .aes50a_rmii_tx_en_out(a_txen), .aes50a_rmii_txd_0_out(a_txd0), .aes50a_rmii_txd_1_out(a_txd1),
-  .aes50a_rmii_crs_dv_in(a_crs), .aes50a_rmii_rxd_0_in(a_rx0), .aes50a_rmii_rxd_1_in(a_rx1),
+  .aes50a_rmii_crs_dv_in(a_crs), .aes50a_rmii_rxd_0_in(a_rx0), .aes50a_rmii_rxd_1_in(a_rx1), .aes50a_rmii_rx_er_in(inj_a_er),
   .aes50a_clk1_rx_in(1'b0), .aes50a_clk1_rx_nen_out(unused_aux[0]), .aes50a_clk1_tx_en_out(unused_aux[1]), .aes50a_clk1_tx_out(unused_aux[2]),
   .aes50a_clk2_rx_in(1'b0), .aes50a_clk2_rx_nen_out(unused_aux[3]), .aes50a_clk2_tx_en_out(unused_aux[4]), .aes50a_clk2_tx_out(unused_aux[5]),
   .aes50b_rmii_clk_out(b_clk), .aes50b_rmii_tx_en_out(b_txen), .aes50b_rmii_txd_0_out(b_txd0), .aes50b_rmii_txd_1_out(b_txd1),
-  .aes50b_rmii_crs_dv_in(b_crs), .aes50b_rmii_rxd_0_in(b_rx0), .aes50b_rmii_rxd_1_in(b_rx1),
+  .aes50b_rmii_crs_dv_in(b_crs), .aes50b_rmii_rxd_0_in(b_rx0), .aes50b_rmii_rxd_1_in(b_rx1), .aes50b_rmii_rx_er_in(inj_b_er),
   .aes50b_clk1_rx_in(1'b0), .aes50b_clk1_rx_nen_out(unused_aux[6]), .aes50b_clk1_tx_en_out(unused_aux[7]), .aes50b_clk1_tx_out(unused_aux[8]),
   .aes50b_clk2_rx_in(1'b0), .aes50b_clk2_rx_nen_out(unused_aux[9]), .aes50b_clk2_tx_en_out(unused_aux[10]), .aes50b_clk2_tx_out(unused_aux[11])
  );
@@ -2077,6 +2078,35 @@ module tb_integrated;
    spi_w32(REG_TRI_CTRL, 32'd0);
    spi_w32(REG_NCO_STEP, NCO_STEP_NOMINAL);
    $display("PASS [28] Multi-rate 96/88.2/44.1 kHz (2x TDM8/DL32 I2S, AES3 CS, ADAT/P16 gate, NCO44, AES50 lock) verified");
+  end
+
+  // Verify stock constant-HIGH pins (D2/E2/F2/E19) and RMII RX_ER rejection on valid-FCS frame
+  check(stock_hi === 4'b1111, "STOCK_HI pins (D2/E2/F2/E19) statically driven HIGH");
+  begin : test_rx_er_reject
+   reg [31:0] bad_before, bad_after, rx_stat;
+   loop_ab = 0; loop_aa = 0; loop_bb = 0;
+   for (i = 0; i < 8; i = i + 1) spi_w32(REG_RX_CTRL, 32'd1);
+   spi_w32(REG_TRI_CTRL, (32'd1 << 8)); // ip_ctrl_rx_en=1 so valid ARP would enter ctrl FIFO
+   for (i = 0; i < 64; i = i + 1) inj_buf[i] = 8'h30 + i[7:0];
+   for (i = 0; i < 6; i = i + 1) inj_buf[i] = 8'hff;
+   inj_buf[6]=8'h00; inj_buf[7]=8'h11; inj_buf[8]=8'h22; inj_buf[9]=8'h33; inj_buf[10]=8'h44; inj_buf[11]=8'h77;
+   inj_buf[12]=8'h08; inj_buf[13]=8'h06;
+   spi_r32(REG_CNT_BAD_A, bad_before);
+   fork
+    inject_good_frame(1'b0, 64);
+    begin
+     repeat (60) @(posedge dut.clk);
+     inj_a_er = 1'b1;
+     repeat (4) @(posedge dut.clk);
+     inj_a_er = 1'b0;
+    end
+   join
+   #2000;
+   spi_r32(REG_CNT_BAD_A, bad_after);
+   spi_r32(REG_RX_CTRL, rx_stat);
+   check(bad_after == bad_before + 32'd1 && rx_stat[15:12] == 4'd0,
+         "RMII RX_ER mid-frame rejects valid-FCS frame and increments REG_CNT_BAD_A");
+   spi_w32(REG_TRI_CTRL, 32'd0);
   end
 
   if (errors == 0) begin

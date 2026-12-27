@@ -131,14 +131,14 @@ module tb_aes50_loop;
   .DL_MCLK(dl_mclk), .DL_BCLK(dl_bclk), .DL_LRCK(dl_lrck), .DL_DATA(dl_data),
   .P16_A_TXP(p16_ap), .P16_A_TXM(p16_am), .P16_B_TXP(p16_bp), .P16_B_TXM(p16_bm),
   .AES3_A_TXP(aes_ap), .AES3_A_TXM(aes_am), .AES3_B_TXP(aes_bp), .AES3_B_TXM(aes_bm),
-  .ADAT1_TX(adat1), .ADAT2_TX(adat2),
+  .ADAT1_TX(adat1), .ADAT2_TX(adat2), .STOCK_HI(),
   .phy_rst_n_out(phy_rst_n), .phy_mdc_out(phy_mdc), .phy_mdio(phy_mdio),
   .aes50a_rmii_clk_out(a_clk), .aes50a_rmii_tx_en_out(a_txen), .aes50a_rmii_txd_0_out(a_txd0), .aes50a_rmii_txd_1_out(a_txd1),
-  .aes50a_rmii_crs_dv_in(1'b0), .aes50a_rmii_rxd_0_in(1'b0), .aes50a_rmii_rxd_1_in(1'b0),
+  .aes50a_rmii_crs_dv_in(1'b0), .aes50a_rmii_rxd_0_in(1'b0), .aes50a_rmii_rxd_1_in(1'b0), .aes50a_rmii_rx_er_in(1'b0),
   .aes50a_clk1_rx_in(1'b0), .aes50a_clk1_rx_nen_out(a_clk1_rx_nen), .aes50a_clk1_tx_en_out(a_clk1_tx_en), .aes50a_clk1_tx_out(a_clk1_tx),
   .aes50a_clk2_rx_in(1'b0), .aes50a_clk2_rx_nen_out(a_clk2_rx_nen), .aes50a_clk2_tx_en_out(a_clk2_tx_en), .aes50a_clk2_tx_out(a_clk2_tx),
   .aes50b_rmii_clk_out(b_clk), .aes50b_rmii_tx_en_out(b_txen), .aes50b_rmii_txd_0_out(b_txd0), .aes50b_rmii_txd_1_out(b_txd1),
-  .aes50b_rmii_crs_dv_in(peer_rmii_tx_en), .aes50b_rmii_rxd_0_in(wire_peer_rxd[0]), .aes50b_rmii_rxd_1_in(wire_peer_rxd[1]),
+  .aes50b_rmii_crs_dv_in(peer_rmii_tx_en), .aes50b_rmii_rxd_0_in(wire_peer_rxd[0]), .aes50b_rmii_rxd_1_in(wire_peer_rxd[1]), .aes50b_rmii_rx_er_in(1'b0),
   .aes50b_clk1_rx_in(dut_b_clk1_rx), .aes50b_clk1_rx_nen_out(b_clk1_rx_nen), .aes50b_clk1_tx_en_out(b_clk1_tx_en), .aes50b_clk1_tx_out(b_clk1_tx),
   .aes50b_clk2_rx_in(dut_b_clk2_rx), .aes50b_clk2_rx_nen_out(b_clk2_rx_nen), .aes50b_clk2_tx_en_out(b_clk2_tx_en), .aes50b_clk2_tx_out(b_clk2_tx)
  );
