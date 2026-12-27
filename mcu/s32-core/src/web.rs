@@ -267,7 +267,6 @@ impl WebServer {
         }
         let payload = &tcp[data_off..];
 
-        // Locate existing slot for this peer tuple.
         let mut found = None;
         for i in 0..TCP_SLOTS {
             if self.slots[i].state != TcpState::Closed
@@ -295,7 +294,6 @@ impl WebServer {
                 None => match (0..TCP_SLOTS).find(|&i| self.slots[i].state == TcpState::Closed) {
                     Some(i) => i,
                     None => {
-                        // Both slots busy: reject with RST cleanly.
                         send_raw_rst(our_mac, our_ip, src_mac, src_ip, src_port, seq.wrapping_add(1), role, rx_port, fpga, tx_buf);
                         return;
                     }
@@ -345,7 +343,6 @@ impl WebServer {
                     if seq == self.slots[idx].rcv_nxt {
                         self.handle_http_bytes(idx, now_ms, payload, our_mac, our_ip, role, fpga, tx_buf, cb);
                     } else {
-                        // Duplicate or out-of-order segment: emit cumulative ACK without re-delivering.
                         self.send_pure_ack(idx, our_mac, our_ip, role, fpga, tx_buf);
                     }
                 } else if (flags & TCP_FIN) != 0 {
@@ -423,7 +420,6 @@ impl WebServer {
                 self.req_len = 0;
                 self.start_static_resp(idx, "400 Bad Request", "application/json", b"{\"error\":\"req_too_large\"}", now_ms, our_mac, our_ip, role, fpga, tx_buf);
             } else {
-                // ACK partial HTTP headers and wait for remaining segment.
                 self.send_pure_ack(idx, our_mac, our_ip, role, fpga, tx_buf);
             }
             return;
@@ -454,12 +450,10 @@ impl WebServer {
         }
         let body_end = body_off + content_len;
         if req_len < body_end {
-            // ACK headers and wait for POST body segment.
             self.send_pure_ack(idx, our_mac, our_ip, role, fpga, tx_buf);
             return;
         }
 
-        // Complete HTTP request received: dispatch and release req_buf immediately.
         let mut req_copy = [0u8; REQ_BUF_LEN];
         req_copy[..req_len].copy_from_slice(&self.req_buf[..req_len]);
         self.req_owner = None;

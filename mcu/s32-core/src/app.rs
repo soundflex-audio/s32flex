@@ -619,8 +619,6 @@ impl S32App {
         self.ptp.set_force_master(cfg.clock_mode == ClockMode::Internal);
 
         if clean_switch {
-            // Clean switching: assert analog + digital mute, cancel unapplied phantom requests,
-            // discard partial Aux RX, clear playback ring, reset clock & stability timer.
             self.dig_mute = true;
             self.mute = MuteState::Muted;
             board.set_mute(MuteState::Muted);
@@ -643,7 +641,6 @@ impl S32App {
             self.write_tri_ctrl(fpga, false);
         }
 
-        // Program AES67 static registers and schedule shadow swap for TX enable/port masks.
         fpga.write_aes67_src_ip(self.net.ip());
         fpga.write_aes67_tx_mcast(cfg.aes67_tx_cfg.base_mcast);
         let (eff_en, eff_pm) = self.effective_aes67_tx_masks(cfg.aes67_tx_cfg);
@@ -687,11 +684,9 @@ impl S32App {
             return (0, pm);
         }
         if !role.is_dual_lag() {
-            // Route all enabled AES67 streams onto the single active Ethernet port.
             let p = role.primary_eth();
             pm = if p == Port::B { 0x0F } else { 0x00 };
         }
-        // Mask off any stream whose port cannot TX Ethernet.
         for s in 0..4u8 {
             let port = if (pm & (1 << s)) != 0 { Port::B } else { Port::A };
             if !role.can_tx(port) {
@@ -897,7 +892,6 @@ impl S32App {
             self.mode.primary()
         };
 
-        // 1. Drain control RX FIFO (capped to MAX_RX_PER_POLL = 4 frames/tick).
         for _ in 0..MAX_RX_PER_POLL {
             let Some(meta) = fpga.rx_pop(&mut self.rx_buf) else {
                 break;
@@ -998,7 +992,6 @@ impl S32App {
             }
         }
 
-        // 2. SoundGrid clock / sync state machine
         {
             let allow_beacon = !self.tri_capable || primary_proto == PrimaryProto::SoundGrid;
             let mut emit = Emit {
@@ -1014,7 +1007,6 @@ impl S32App {
             self.on_event(ev, fpga);
         }
 
-        // 2b. Sample rate updates (SG 44.1 / 48 / 88.2 / 96 kHz; AES50 & AES67 locked to 48 kHz)
         let desired_rate = if self.tri_capable && primary_proto != PrimaryProto::SoundGrid {
             48_000
         } else {
@@ -1025,7 +1017,6 @@ impl S32App {
             self.apply_sample_rate(desired_rate, fpga, board);
         }
 
-        // 3. Audio-domain 100 ms ramp back to nominal in Internal mode
         let ticks_100ms = if self.clock.is_44k1() {
             TICKS_PER_100MS_44K1
         } else {
@@ -1050,7 +1041,6 @@ impl S32App {
             }
         }
 
-        // 4. Link polling + Smart Dual-Port (or legacy LAG supervisor)
         if !self.tri_capable {
             if now_ms.wrapping_sub(self.last_link_ms) >= LINK_POLL_MS || self.last_link_ms == 0 {
                 self.last_link_ms = now_ms;
@@ -1113,7 +1103,6 @@ impl S32App {
                 self.aes67_shadow_dirty = true;
             }
 
-            // 5. IPv4 stack, PTPv2, Web server, AES50 Aux
             let cfg_copy = *self.config_store.applied();
             self.net.poll(
                 now_ms,
@@ -1186,23 +1175,19 @@ impl S32App {
             }
         }
 
-        // 6. Reservation-safe stream table + AES67 shadow sync
         self.sync_streams(fpga);
 
-        // 7. Preamp / 48V / synchronized gain compensation
         self.apply_controls(now_ms, now_tick, fpga, board);
         if let Some(on) = self.backend.identify.take() {
             self.identify_on = on;
             board.set_identify(on);
         }
 
-        // 8. Maintenance-window Flash config persistence (only when no pending_gain active)
         if self.tri_capable && self.config_store.save_pending() {
             let pend = self.has_pending_gain(fpga);
             let _ = self.config_store.save_if_needed(&mut BoardFlash(board), pend);
         }
 
-        // 9. Unified mute / 500 ms stability gate
         self.update_mute(now_ms, fpga, board);
         board.feed_watchdog();
     }
@@ -1330,7 +1315,6 @@ impl S32App {
                 }
             }
             PtpOutcome::PhaseErrorTicks(err_ticks) => {
-                // PTP drives the single ClockServo ONLY when Primary == AES67 and ClockMode == Auto.
                 if cfg.primary_proto == PrimaryProto::Aes67 && cfg.clock_mode == ClockMode::Auto {
                     if let Some(step) = self.servo.on_phase_error_ticks(err_ticks) {
                         fpga.set_nco_step(step);
@@ -1356,8 +1340,7 @@ impl S32App {
         fpga: &mut F,
         board: &mut B,
     ) {
-        // Take snapshot and temporarily extract WebServer via mem::replace? No, WebServer is ~1.7 KiB;
-        // instead use an inner helper struct over disjoint fields so zero bytes are copied.
+        // Borrow disjoint fields via BridgeCb to avoid copying WebServer (~1.7 KiB) on stack.
         let mut pending_cfg: Option<DeviceConfig> = None;
         let mut pending_preamp: Option<(u8, Option<i8>, Option<bool>)> = None;
         let mut reboot_req = false;
@@ -1549,11 +1532,9 @@ impl S32App {
     }
 
     fn sync_streams<F: FpgaPort>(&mut self, fpga: &mut F) {
-        // Check if an armed ACT_ST reservation has finished committing in tri-proto hardware.
         if self.tri_capable && self.programmed_activation.is_some() {
             let act_ctrl = fpga.read_act_ctrl();
             if (act_ctrl & ACT_CTRL_ARM) == 0 {
-                // Reservation committed on swap_pulse.
                 self.programmed_activation = None;
             }
         }
@@ -1564,8 +1545,7 @@ impl S32App {
                 let act_armed = self.programmed_activation.is_some()
                     || (fpga.read_act_ctrl() & ACT_CTRL_ARM) != 0;
                 let bank_busy = (fpga.read_smart_bcast() & BCAST_BANK_BUSY) != 0;
-                // Reservation safety: never overwrite shadow tables or fire swap_now while
-                // an ACT_ST reservation is pending or bank_busy == 1.
+                // Never overwrite shadow tables or fire swap_now while ACT_ST is armed or bank_busy == 1.
                 if act_armed || bank_busy {
                     return;
                 }
@@ -1758,7 +1738,7 @@ impl S32App {
         fpga: &mut F,
         board: &mut B,
     ) {
-        // 1. Legacy software-timed pending_gain dispatch (tri-capable uses HW REG_GAIN_EXEC).
+        // Software-timed pending_gain path (tri-capable FPGAs use HW REG_GAIN_EXEC).
         let mut legacy_pending = [false; 2];
         for ch in 0..PREAMP_CHANNELS {
             if let Some((due_tick, target, delta)) = self.pending_gain[ch] {

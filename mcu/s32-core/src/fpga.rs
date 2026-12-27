@@ -1,4 +1,4 @@
-//! MCU <-> FPGA SPI register interface (legacy SG + tri-protocol v1).
+//! MCU <-> FPGA SPI register interface (SoundGrid + tri-protocol v1).
 
 use crate::regs::*;
 
@@ -179,7 +179,7 @@ pub trait FpgaPort {
     fn arm_stream_swap(&mut self, at_st: Option<u32>);
     fn commit_gain(&mut self, ch: usize, target_q420: u32, delta_q420: u32);
 
-    // ---- Tri-protocol v1 extensions (graceful legacy defaults) ----
+    // ---- Tri-protocol v1 extensions ----
 
     fn cap_id(&mut self) -> u32 {
         0

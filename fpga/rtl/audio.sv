@@ -166,7 +166,7 @@ module engine(
  wire [23:0] src, quant;
  tdm_input input_bus(clk, phase, dbl, phys_sample[0], ad, ch, src);
 
- // Unified 256 x 24-bit gain RAM (1 DP16KD replacing 60 DPR16X4):
+ // Unified 256 x 24-bit gain RAM (1 DP16KD):
  // 0..31: current, 32..63: target, 64..95: slew, 96..127: stg_target, 128..159: stg_slew.
  (* ram_style = "block" *) reg [23:0] g_ram[0:255];
  reg [23:0] g_q = 0;

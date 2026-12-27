@@ -379,7 +379,6 @@ impl PtpEngine {
     ) {
         self.advance_tick(now_tick);
 
-        // 1. Check pending hardware TX SFD timestamp completion.
         if let Some((_ts_port, ts_tick)) = fpga.read_tx_ts() {
             match self.tx_flight {
                 TxTsFlight::MasterSync { seq, .. } => {
@@ -420,7 +419,6 @@ impl PtpEngine {
             }
         }
 
-        // 2. GM timeout -> promote to Master if no better GM heard.
         if self.force_master {
             self.role = PtpRole::Master;
             self.gm = None;
@@ -443,10 +441,8 @@ impl PtpEngine {
             return;
         }
 
-        // 3. Periodic TX per role (respecting single-flight tx_ts_arm).
         match self.role {
             PtpRole::Master => {
-                // Flush any queued E2E Delay_Resp replies first; keep head on FPGA Busy.
                 while self.delay_resp_len > 0 {
                     let Some(resp) = self.delay_resp_q[self.delay_resp_head] else {
                         self.delay_resp_len = 0;

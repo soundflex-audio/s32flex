@@ -1261,14 +1261,12 @@ fn net_arp_icmp_autoip_and_web_endpoints() {
         body
     };
 
-    // Slot 0 holds /api/state unacked -> concurrent Slot 1 /api/state gets 503 Busy!
     let r1 = send_http(&mut web, &mut cb, &mut fpga, &mut tx_buf, 50001, b"GET /api/state HTTP/1.1\r\n\r\n", false);
     assert!(r1.starts_with(b"HTTP/1.1 200 OK"));
     let r2 = send_http(&mut web, &mut cb, &mut fpga, &mut tx_buf, 50002, b"GET /api/state HTTP/1.1\r\n\r\n", true);
     assert!(r2.starts_with(b"HTTP/1.1 503 Service Unavailable"));
     web.reset();
 
-    // POST /api/preamp when Primary == SoundGrid -> 409 Conflict.
     let r_ro = send_http(
         &mut web,
         &mut cb,
@@ -1280,7 +1278,6 @@ fn net_arp_icmp_autoip_and_web_endpoints() {
     );
     assert!(r_ro.starts_with(b"HTTP/1.1 409 Conflict"));
 
-    // POST /api/config switching Primary to AES67 (no global seq blocking).
     let cfg_req = b"POST /api/config HTTP/1.1\r\nContent-Length: 27\r\n\r\n{\"seq\":7,\"primary\":\"aes67\"}";
     let r_cfg1 = send_http(&mut web, &mut cb, &mut fpga, &mut tx_buf, 50004, cfg_req, true);
     assert!(r_cfg1.starts_with(b"HTTP/1.1 200 OK"));
@@ -1289,7 +1286,6 @@ fn net_arp_icmp_autoip_and_web_endpoints() {
     assert!(r_cfg2.starts_with(b"HTTP/1.1 200 OK"));
     assert_eq!(cb.apply_count, 2, "every POST reaches callback without global seq trap");
 
-    // POST /api/preamp now succeeds when Primary == AES67.
     let r_rw = send_http(
         &mut web,
         &mut cb,
@@ -1302,12 +1298,10 @@ fn net_arp_icmp_autoip_and_web_endpoints() {
     assert!(r_rw.starts_with(b"HTTP/1.1 200 OK"));
     assert_eq!(cb.preamp_calls, 1);
 
-    // POST /api/reboot schedules reboot.
     let r_rb = send_http(&mut web, &mut cb, &mut fpga, &mut tx_buf, 50007, b"POST /api/reboot HTTP/1.1\r\n\r\n", true);
     assert!(r_rb.starts_with(b"HTTP/1.1 200 OK"));
     assert!(cb.rebooted);
 
-    // Direct parse_config_patch rejects invalid AES50 char.
     assert!(parse_config_patch(b"{\"a50dev\":\"A\"}", DeviceConfig::DEFAULT).is_err());
 }
 
@@ -1352,7 +1346,6 @@ fn reg_fpga_tri_cap_rx_write_order_and_single_step_mdio() {
     assert!(fpga.probe());
     assert!(fpga.tri_capable());
 
-    // Tri-proto FPGA clamps RX latency to 240 - fpp (for fpp=32 -> 208).
     let mut rx = HwRxStream::DISABLED;
     rx.enable = true;
     rx.fpp = 32;
@@ -1361,7 +1354,6 @@ fn reg_fpga_tri_cap_rx_write_order_and_single_step_mdio() {
     let (_, words) = fpga.bus.writes.iter().rev().find(|(a, _)| *a == REG_RX_TABLE_BASE).unwrap();
     assert_eq!((words[0] >> 10) & 0xFF, 208);
 
-    // AES67 RX slot write-order: disable Word 0 (0) -> Word 1 -> RX_PT -> RX_OFF -> enable Word 0.
     fpga.bus.writes.clear();
     fpga.write_aes67_rx_slot(1, true, [239, 69, 32, 12], 5004, 8, 8, 96, 98, 0x1234);
     let seq: Vec<u16> = fpga.bus.writes.iter().map(|(a, _)| *a).collect();
@@ -1390,7 +1382,6 @@ fn clean_primary_switch_pll_unlock_and_bank01_gain_exec() {
     let mut board = TriMockBoard::new();
     app.init(DsproS32::new(MAC_M), MAC_M, &mut fpga, &mut board);
 
-    // Switch to AES67 Primary + Internal Clock + Static IP -> asserts TRI_DIG_MUTE + ring clear.
     let mut cfg = *app.config();
     cfg.primary_proto = PrimaryProto::Aes67;
     cfg.clock_mode = ClockMode::Internal;
@@ -1406,21 +1397,18 @@ fn clean_primary_switch_pll_unlock_and_bank01_gain_exec() {
     assert_ne!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
     assert_eq!(app.mute_state(), MuteState::Muted);
 
-    // Advance 400 ms -> still muted (< 500 ms stability window).
     board.ms = 100;
     app.poll(&mut fpga, &mut board);
     board.ms = 500;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.mute_state(), MuteState::Muted);
 
-    // Inject pll_unlock_sticky at 550 ms -> MUST reset 500 ms stability timer!
     fpga.smart_bcast |= BCAST_PLL_UNLOCK_STICKY;
     board.ms = 550;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.mute_state(), MuteState::Muted);
     assert_eq!(fpga.smart_bcast & BCAST_PLL_UNLOCK_STICKY, 0, "sticky unlock cleared");
 
-    // 450 ms later (t=1000 ms) -> still muted; at t=1150 ms (>500 ms clean) -> Running!
     board.ms = 600;
     app.poll(&mut fpga, &mut board);
     board.ms = 1000;
@@ -1431,11 +1419,10 @@ fn clean_primary_switch_pll_unlock_and_bank01_gain_exec() {
     assert_eq!(app.mute_state(), MuteState::Running);
     assert_eq!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
 
-    // Bank 0 (ch 0) and Bank 1 (ch 16) analog step arms REG_GAIN_EXEC independently & defers Flash save.
     fpga.gain_exec_arms.clear();
     fpga.staged_gains.clear();
-    app.backend.set_db(0, 30);  // Bank 0 (ch 0..15)
-    app.backend.set_db(16, 30); // Bank 1 (ch 16..31)
+    app.backend.set_db(0, 30);
+    app.backend.set_db(16, 30);
     board.ms = 1200;
     app.poll(&mut fpga, &mut board);
     assert!(fpga.staged_gains.iter().any(|&(ch, _, _)| ch == 0));
@@ -1443,13 +1430,11 @@ fn clean_primary_switch_pll_unlock_and_bank01_gain_exec() {
     assert!(fpga.gain_exec_arms.iter().any(|&(_, b0, b1)| b0 && !b1));
     assert!(fpga.gain_exec_arms.iter().any(|&(_, b0, b1)| !b0 && b1));
 
-    // Config change while pending_b0/pending_b1 is active MUST defer Flash save until clear!
     let mut cfg2 = cfg;
     cfg2.aes50_device_char = b'Z';
     let res = app.set_device_config(cfg2, &mut fpga, &mut board).unwrap();
     assert!(res.applied && res.deferred && !res.saved);
 
-    // Clear hardware pending flags across remaining analog steps -> maintenance-window save completes once idle!
     for step_ms in [1250u32, 1300, 1350, 1400, 1450] {
         fpga.pending_b0 = false;
         fpga.pending_b1 = false;
@@ -1460,12 +1445,11 @@ fn clean_primary_switch_pll_unlock_and_bank01_gain_exec() {
 }
 
 // ============================================================================
-// 10. Regression tests for R1 MCU review fixes (P0-2..P2-2)
+// 10. Edge-case & protocol conformance tests
 // ============================================================================
 
 #[test]
-fn p0_2_tick_and_st_alignment_under_control_load() {
-    // 1. Verify RegFpga::tick_and_st retries once when ST crosses a boundary, and falls back to 3-word burst.
+fn tick_and_st_alignment_under_control_load() {
     struct SteppingBus {
         st_seq: Vec<u32>,
         st_idx: usize,
@@ -1501,7 +1485,6 @@ fn p0_2_tick_and_st_alignment_under_control_load() {
         fn write_bytes(&mut self, _addr: u16, _data: &[u8]) {}
     }
 
-    // Retry once succeeds when ST crosses between st1 and st2, then stays stable at st2==st3.
     let mut fpga_retry = RegFpga::new(SteppingBus {
         st_seq: vec![100, 101, 101],
         st_idx: 0,
@@ -1514,7 +1497,6 @@ fn p0_2_tick_and_st_alignment_under_control_load() {
     assert_eq!(tk, 101 * 1024);
     assert!(!fpga_retry.bus.burst_called);
 
-    // Fallback to single 3-word burst if ST changes on both attempts.
     let mut fpga_burst = RegFpga::new(SteppingBus {
         st_seq: vec![200, 201, 202],
         st_idx: 0,
@@ -1526,12 +1508,10 @@ fn p0_2_tick_and_st_alignment_under_control_load() {
     assert!(fpga_burst.bus.burst_called);
     assert_eq!((tk_b, st_b), (202 * 1024, 202));
 
-    // 2. End-to-end S32App: heavy RX control traffic advances tick & ST by 43 samples inside poll(),
-    //    yet periodic rx_rtp_off MUST stay invariant (zero 43-sample skew!).
     let mut app = S32App::new_const();
     let mut fpga = DualBankFakeFpga::new();
     let mut board = TriMockBoard::new();
-    fpga.tick = 49_152_000; // 48,000 samples
+    fpga.tick = 49_152_000;
     fpga.st = 1_000;
     app.init(DsproS32::new(MAC_M), MAC_M, &mut fpga, &mut board);
 
@@ -1542,7 +1522,6 @@ fn p0_2_tick_and_st_alignment_under_control_load() {
     app.set_device_config(cfg, &mut fpga, &mut board).unwrap();
     let baseline_off = fpga.aes67_rx_off[0];
 
-    // Simulate control RX frame consuming 43 samples during rx_pop().
     fpga.rx_pop_tick_step = 43 * 1024;
     fpga.rx_pop_st_step = 43;
     fpga.push_rx(Port::A, vec![0u8; 64]);
@@ -1555,7 +1534,7 @@ fn p0_2_tick_and_st_alignment_under_control_load() {
 }
 
 #[test]
-fn p0_3_web_content_length_overflow_malformed_and_exact_fit() {
+fn web_content_length_overflow_malformed_and_exact_fit() {
     assert_eq!(parse_content_length(b"GET / HTTP/1.1\r\nHost: a"), ContentLength::Missing);
     assert_eq!(
         parse_content_length(b"POST / HTTP/1.1\r\nContent-Length: 42"),
@@ -1648,17 +1627,14 @@ fn p0_3_web_content_length_overflow_malformed_and_exact_fit() {
         out
     };
 
-    // usize::MAX and decimal overflow must return 413 cleanly without release wrap-around panic.
     let req_umax = format!("POST /api/config HTTP/1.1\r\nContent-Length: {}\r\n\r\n{{}}", usize::MAX);
     assert!(run_req(&mut web, &mut cb, &mut fpga, &mut tx_buf, 41001, req_umax.as_bytes()).starts_with(b"HTTP/1.1 413"));
     let req_ovf = b"POST /api/config HTTP/1.1\r\nContent-Length: 999999999999999999999999999999\r\n\r\n{}";
     assert!(run_req(&mut web, &mut cb, &mut fpga, &mut tx_buf, 41002, req_ovf).starts_with(b"HTTP/1.1 413"));
 
-    // Malformed Content-Length must return 400 Bad Request.
     let req_bad = b"POST /api/config HTTP/1.1\r\nContent-Length: 12xyz\r\n\r\n{}";
     assert!(run_req(&mut web, &mut cb, &mut fpga, &mut tx_buf, 41003, req_bad).starts_with(b"HTTP/1.1 400"));
 
-    // Exact 512-byte buffer fit must succeed with 200 OK.
     let prefix = b"POST /api/config HTTP/1.1\r\nContent-Length: 462\r\n\r\n";
     assert_eq!(prefix.len(), 50);
     let mut exact_req = Vec::with_capacity(512);
@@ -1676,8 +1652,7 @@ fn p0_3_web_content_length_overflow_malformed_and_exact_fit() {
 }
 
 #[test]
-fn p0_4_and_p1_3_ptp_master_delay_resp_and_boundary_clock() {
-    // --- P0-4: Master handles Delay_Req, retains on Busy, sends full 10-byte Delay_Resp ---
+fn ptp_master_delay_resp_and_boundary_clock() {
     let mut master = PtpEngine::new();
     master.init(MAC_M.0, 0, true);
     let mut fpga = DualBankFakeFpga::new();
@@ -1686,25 +1661,22 @@ fn p0_4_and_p1_3_ptp_master_delay_resp_and_boundary_clock() {
 
     let mut dreq = [0u8; 44];
     dreq[0] = 0x01; // MSG_DELAY_REQ
-    dreq[1] = 2;    // PTPv2
+    dreq[1] = 2;
     dreq[2..4].copy_from_slice(&44u16.to_be_bytes());
-    dreq[4] = 0;    // Domain 0
-    // correctionField = 2500 ns << 16
+    dreq[4] = 0;
     let corr_scaled: i64 = 2500i64 << 16;
     dreq[8..16].copy_from_slice(&corr_scaled.to_be_bytes());
     let req_port_id: [u8; 10] = [0xAA, 0xBB, 0xCC, 0xFF, 0xFE, 0x11, 0x22, 0x33, 0x00, 0x07];
     dreq[20..30].copy_from_slice(&req_port_id);
     dreq[30..32].copy_from_slice(&0x1234u16.to_be_bytes());
 
-    let rx_tick = 49_152_000 + 49_152; // 1.001 s = 1_001_000_000 ns
+    let rx_tick = 49_152_000 + 49_152; // 1.001 s
     master.on_udp(100, rx_tick, &dreq);
 
-    // FPGA TX Busy on first poll -> Delay_Resp must be retained!
     fpga.tx_ctrl_stat = TX_CTRL_STAT_SENDING;
     master.poll(100, rx_tick, [192, 168, 1, 32], Port::A, &mut fpga, &mut tx_buf);
     assert!(fpga.tx_sent.is_empty());
 
-    // Clear Busy -> Delay_Resp emitted on UDP port 320 with exact seq, req_port_id, t4, corr!
     fpga.tx_ctrl_stat = 0;
     master.poll(110, rx_tick, [192, 168, 1, 32], Port::A, &mut fpga, &mut tx_buf);
     let dresp_frame = fpga
@@ -1727,21 +1699,20 @@ fn p0_4_and_p1_3_ptp_master_delay_resp_and_boundary_clock() {
     let ns = u32::from_be_bytes([ptp[40], ptp[41], ptp[42], ptp[43]]) as i64;
     assert_eq!(sec * 1_000_000_000 + ns, 1_001_000_000);
 
-    // --- P1-3: Boundary Clock upstream portIdentity, 2-step correctionField sum, full 10-byte Delay_Resp ---
+    // Boundary Clock: sourcePortIdentity != grandmasterIdentity
     let mut slave = PtpEngine::new();
     slave.init(MAC_M.0, 0, false);
-    slave.advance_tick(49_152_000); // local = 1_000_000_000 ns
+    slave.advance_tick(49_152_000);
 
     let gm_id: [u8; 8] = [0x00, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x55];
     let bc_port: [u8; 10] = [0x10, 0x20, 0x30, 0xFF, 0xFE, 0x40, 0x50, 0x60, 0x00, 0x03];
     let rogue_port: [u8; 10] = [0x99, 0x88, 0x77, 0xFF, 0xFE, 0x66, 0x55, 0x44, 0x00, 0x01];
 
-    // Announce from Boundary Clock: sourcePortIdentity = bc_port, grandmasterIdentity = gm_id (!= bc_port)
     let mut ann = [0u8; 64];
     ann[0] = 0x0B; // Announce
     ann[1] = 2;
     ann[20..30].copy_from_slice(&bc_port);
-    ann[47] = 64; // priority1 (better than own 248)
+    ann[47] = 64;
     ann[48] = 128;
     ann[49] = 0x20;
     ann[52] = 128;
@@ -1751,7 +1722,6 @@ fn p0_4_and_p1_3_ptp_master_delay_resp_and_boundary_clock() {
     assert_eq!(slave.gm_clock_id(), gm_id);
     assert_eq!(slave.upstream_port_id(), Some(bc_port));
 
-    // 2-step Sync from bc_port (with 1000 ns correction) + stray Follow_Up from rogue_port (same seq!) + real Follow_Up (with 500 ns correction)
     let mut sync = [0u8; 44];
     sync[0] = 0x00;
     sync[1] = 2;
@@ -1761,7 +1731,6 @@ fn p0_4_and_p1_3_ptp_master_delay_resp_and_boundary_clock() {
     sync[30..32].copy_from_slice(&55u16.to_be_bytes());
     assert_eq!(slave.on_udp(110, 49_152_000, &sync), PtpOutcome::None);
 
-    // Stray Follow_Up from rogue port with same seq=55 MUST be ignored without clearing pending_sync!
     let mut rogue_fup = [0u8; 44];
     rogue_fup[0] = 0x08;
     rogue_fup[1] = 2;
@@ -1769,53 +1738,50 @@ fn p0_4_and_p1_3_ptp_master_delay_resp_and_boundary_clock() {
     rogue_fup[30..32].copy_from_slice(&55u16.to_be_bytes());
     assert_eq!(slave.on_udp(111, 49_152_000, &rogue_fup), PtpOutcome::None);
 
-    // Genuine Follow_Up from bc_port with t1 = 1_000_000_000 ns and corr = 500 ns -> total t1 = 1_000_001_500 ns -> offset = -1500 ns!
     let mut fup = [0u8; 44];
     fup[0] = 0x08;
     fup[1] = 2;
     fup[8..16].copy_from_slice(&(500i64 << 16).to_be_bytes());
     fup[20..30].copy_from_slice(&bc_port);
     fup[30..32].copy_from_slice(&55u16.to_be_bytes());
-    fup[39] = 1; // sec = 1, ns = 0
+    fup[39] = 1;
     let out = slave.on_udp(112, 49_152_000, &fup);
     assert!(matches!(out, PtpOutcome::PhaseErrorTicks(_)));
     assert_eq!(slave.last_offset_ns(), -1500, "two-step Sync + Follow_Up correctionFields must both accumulate");
 
-    // Slave sends Delay_Req -> captures t3 -> verify Delay_Resp rejects wrong portNumber and accepts exact 10-byte requestingPortIdentity!
     fpga.tx_sent.clear();
     fpga.tick = 49_152_000;
     slave.poll(1200, 49_152_000, [192, 168, 1, 32], Port::A, &mut fpga, &mut tx_buf);
-    slave.poll(1210, 49_152_000 + 200, [192, 168, 1, 32], Port::A, &mut fpga, &mut tx_buf); // consumes tx_ts_pending (t3)
+    slave.poll(1210, 49_152_000 + 200, [192, 168, 1, 32], Port::A, &mut fpga, &mut tx_buf);
     let mut bad_dresp = [0u8; 54];
     bad_dresp[0] = 0x09;
     bad_dresp[1] = 2;
     bad_dresp[20..30].copy_from_slice(&bc_port);
-    bad_dresp[30..32].copy_from_slice(&0u16.to_be_bytes()); // first seq_delay_req = 0
+    bad_dresp[30..32].copy_from_slice(&0u16.to_be_bytes());
     bad_dresp[39] = 1;
     bad_dresp[40..44].copy_from_slice(&20_000u32.to_be_bytes());
     let own_cid = s32_core::ptp::clock_id_from_mac(MAC_M.0);
     bad_dresp[44..52].copy_from_slice(&own_cid);
-    bad_dresp[52..54].copy_from_slice(&2u16.to_be_bytes()); // WRONG portNumber (2 != 1)
+    bad_dresp[52..54].copy_from_slice(&2u16.to_be_bytes());
     slave.on_udp(1220, 49_152_000, &bad_dresp);
     assert_eq!(slave.mean_path_delay_ns(), 0, "Delay_Resp with wrong portNumber must be rejected");
 
-    bad_dresp[52..54].copy_from_slice(&1u16.to_be_bytes()); // Exact 10-byte portIdentity match
+    bad_dresp[52..54].copy_from_slice(&1u16.to_be_bytes());
     slave.on_udp(1225, 49_152_000, &bad_dresp);
     assert!(slave.mean_path_delay_ns() > 0, "Delay_Resp with exact 10-byte portIdentity must update delay");
 
-    // Upstream switch invalidates pending Sync pairing so old Follow_Up cannot apply.
     sync[30..32].copy_from_slice(&56u16.to_be_bytes());
     slave.on_udp(1300, 49_152_000, &sync);
     let bc_port2: [u8; 10] = [0x01, 0x02, 0x03, 0xFF, 0xFE, 0x04, 0x05, 0x06, 0x00, 0x01];
     ann[20..30].copy_from_slice(&bc_port2);
-    ann[47] = 32; // strictly better priority1 -> switches upstream
+    ann[47] = 32;
     slave.on_udp(1310, 49_152_000, &ann);
     fup[30..32].copy_from_slice(&56u16.to_be_bytes());
     assert_eq!(slave.on_udp(1315, 49_152_000, &fup), PtpOutcome::None);
 }
 
 #[test]
-fn p1_4_igmp_busy_retry_and_router_alert_ihl6() {
+fn igmp_busy_retry_and_router_alert_ihl6() {
     let mut tx_buf = [0u8; MAX_FRAME];
     let len = encode_igmp_v2(MAC_M.0, [192, 168, 1, 32], 0x16, [224, 0, 1, 129], [224, 0, 1, 129], &mut tx_buf);
     assert_eq!(len, 60);
@@ -1826,7 +1792,6 @@ fn p1_4_igmp_busy_retry_and_router_alert_ihl6() {
     assert_eq!(tx_buf[38], 0x16);
     assert_eq!(&tx_buf[42..46], &[224, 0, 1, 129]);
 
-    // Busy retry test: 4 groups, FPGA goes Busy after 1st frame -> remaining 3 groups MUST flush on next poll!
     struct BusyAfterOneFpga {
         inner: DualBankFakeFpga,
         budget: usize,
@@ -1870,7 +1835,6 @@ fn p1_4_igmp_busy_retry_and_router_alert_ihl6() {
     net.sync_multicast_groups(&cfg.aes67_tx_cfg, &cfg.aes67_rx_slots, role, &mut fpga, &mut tx_buf);
     assert_eq!(fpga.inner.tx_sent.len(), 1, "only 1 IGMP report fit before Busy");
 
-    // Next polls with budget=1 each must drain the remaining 3 groups without losing any!
     for ms in [10u32, 20, 30] {
         fpga.budget = 1;
         net.poll(ms, role, &cfg.aes67_tx_cfg, [0; 8], &mut fpga, &mut tx_buf);
@@ -1884,7 +1848,6 @@ fn p1_4_igmp_busy_retry_and_router_alert_ihl6() {
         .collect();
     assert_eq!(reports.len(), 4, "all 4 groups must eventually transmit after Busy retries");
 
-    // Incoming IGMPv2 General Query with IHL=6 Router Alert option must trigger reports.
     fpga.inner.tx_sent.clear();
     let mut query = [0u8; 60];
     encode_igmp_v2(CTRL_MAC.0, [192, 168, 1, 1], 0x11, [224, 0, 0, 1], [0, 0, 0, 0], &mut query);
@@ -1896,7 +1859,7 @@ fn p1_4_igmp_busy_retry_and_router_alert_ihl6() {
 }
 
 #[test]
-fn p1_5_dhcp_t1_renew_t2_rebind_nak_and_expiry_clear_ip() {
+fn dhcp_t1_renew_t2_rebind_nak_and_expiry_clear_ip() {
     let build_dhcp_msg = |msg_type: u8, srv_mac: [u8; 6], srv_ip: [u8; 4], yiaddr: [u8; 4], xid: u32, lease_s: u32| -> Vec<u8> {
         let mut f = vec![0u8; 300];
         f[0..6].copy_from_slice(&MAC_M.0);
@@ -1957,7 +1920,6 @@ fn p1_5_dhcp_t1_renew_t2_rebind_nak_and_expiry_clear_ip() {
     let assigned_ip = [192, 168, 1, 42];
     net.init(MAC_M.0, IpConfig::DEFAULT, 0);
 
-    // 1. Discover -> Offer -> Selecting Request -> ACK (lease 100s)
     net.poll(0, role, &DeviceConfig::DEFAULT.aes67_tx_cfg, [0; 8], &mut fpga, &mut tx_buf);
     let disc = &fpga.tx_sent[0].2;
     let xid = u32::from_be_bytes([disc[46], disc[47], disc[48], disc[49]]);
@@ -1976,7 +1938,6 @@ fn p1_5_dhcp_t1_renew_t2_rebind_nak_and_expiry_clear_ip() {
     assert_eq!(net.source(), IpSource::Dhcp);
     assert!(net.take_ip_changed());
 
-    // 2. T1 (50s -> t = 50_030 ms): Renewing sends UNICAST to dhcp_server with ciaddr=cur_ip, NO opt 50/54!
     fpga.tx_sent.clear();
     net.poll(50_030, role, &DeviceConfig::DEFAULT.aes67_tx_cfg, [0; 8], &mut fpga, &mut tx_buf);
     let renew = fpga
@@ -1989,7 +1950,6 @@ fn p1_5_dhcp_t1_renew_t2_rebind_nak_and_expiry_clear_ip() {
     assert_eq!(&renew.2[54..58], &assigned_ip, "Renewing must set ciaddr = cur_ip");
     assert!(!has_opt(&renew.2[42..], 50) && !has_opt(&renew.2[42..], 54), "Renewing omits Option 50/54");
 
-    // 3. T2 (87.5s -> t = 87_530 ms): Rebinding sends BROADCAST with ciaddr=cur_ip, NO opt 50/54!
     fpga.tx_sent.clear();
     net.poll(87_530, role, &DeviceConfig::DEFAULT.aes67_tx_cfg, [0; 8], &mut fpga, &mut tx_buf);
     let rebind = fpga
@@ -2002,13 +1962,11 @@ fn p1_5_dhcp_t1_renew_t2_rebind_nak_and_expiry_clear_ip() {
     assert_eq!(&rebind.2[54..58], &assigned_ip, "Rebinding must set ciaddr = cur_ip");
     assert!(!has_opt(&rebind.2[42..], 50) && !has_opt(&rebind.2[42..], 54));
 
-    // 4. Full lease expiry (100s -> t = 100_030 ms): MUST immediately clear cur_ip and notify app!
     net.poll(100_030, role, &DeviceConfig::DEFAULT.aes67_tx_cfg, [0; 8], &mut fpga, &mut tx_buf);
     assert_eq!(net.ip(), [0, 0, 0, 0], "cur_ip must clear immediately on lease expiration");
     assert_eq!(net.source(), IpSource::Unbound);
     assert!(net.take_ip_changed());
 
-    // 5. End-to-end S32App: DHCP NAK during Renewing immediately clears cur_ip and writes REG_AES67_SRC_IP = 0!
     let mut app = S32App::new_const();
     let mut fpga2 = DualBankFakeFpga::new();
     let mut board2 = TriMockBoard::new();
@@ -2029,7 +1987,6 @@ fn p1_5_dhcp_t1_renew_t2_rebind_nak_and_expiry_clear_ip() {
     app.poll(&mut fpga2, &mut board2);
     assert_eq!(fpga2.aes67_src_ip, assigned_ip);
 
-    // Trigger T1 Renewing, extract new xid, then deliver DHCP NAK -> REG_AES67_SRC_IP MUST become 0.0.0.0!
     fpga2.tx_sent.clear();
     board2.ms = 50_030;
     app.poll(&mut fpga2, &mut board2);
@@ -2047,7 +2004,7 @@ fn p1_5_dhcp_t1_renew_t2_rebind_nak_and_expiry_clear_ip() {
 }
 
 #[test]
-fn p1_6_lacp_pending_promote_cancelled_on_sync_key_or_port_invalid() {
+fn lacp_pending_promote_cancelled_on_sync_key_or_port_invalid() {
     let partner = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01];
     let make_bridged_pending = || -> (SmartPortManager, PortHwState) {
         let mut sp = SmartPortManager::new();
@@ -2061,7 +2018,6 @@ fn p1_6_lacp_pending_promote_cancelled_on_sync_key_or_port_invalid() {
         let _ = sp.poll(100, hw);
         let _ = sp.poll(800, hw);
         assert_eq!(sp.role(), EffectivePortRole::DaisyChainSwitch { primary: Port::A });
-        // Enter pending_lacp_promote while bridge_idle == 0.
         hw.smart_bcast &= !BCAST_BRIDGE_IDLE;
         let p_a = build_lacpdu_from_partner_ex(partner, 7, 1, 0x1F, MAC_M.0, 1);
         let p_b = build_lacpdu_from_partner_ex(partner, 7, 2, 0x1F, MAC_M.0, 2);
@@ -2072,7 +2028,6 @@ fn p1_6_lacp_pending_promote_cancelled_on_sync_key_or_port_invalid() {
         (sp, hw)
     };
 
-    // Case A: Partner drops Sync while bridge is still draining -> must cancel pending_lacp_promote!
     let (mut sp_a, mut hw_a) = make_bridged_pending();
     let drop_sync = build_lacpdu_from_partner_ex(partner, 7, 2, 0x07, MAC_M.0, 2);
     sp_a.on_rx_frame(920, Port::B, &drop_sync, hw_a);
@@ -2080,7 +2035,6 @@ fn p1_6_lacp_pending_promote_cancelled_on_sync_key_or_port_invalid() {
     let _ = sp_a.poll(930, hw_a);
     assert_ne!(sp_a.role(), EffectivePortRole::Lacp { primary: Port::A });
 
-    // Case B: Partner changes Key while bridge is still draining -> must cancel pending_lacp_promote!
     let (mut sp_b, mut hw_b) = make_bridged_pending();
     let key_chg = build_lacpdu_from_partner_ex(partner, 99, 2, 0x1F, MAC_M.0, 2);
     sp_b.on_rx_frame(920, Port::B, &key_chg, hw_b);
@@ -2088,7 +2042,6 @@ fn p1_6_lacp_pending_promote_cancelled_on_sync_key_or_port_invalid() {
     let _ = sp_b.poll(930, hw_b);
     assert_ne!(sp_b.role(), EffectivePortRole::Lacp { primary: Port::A });
 
-    // Case C: Duplicate partner port numbers or wrong echoed Actor port must never promote!
     let (mut sp_c, mut hw_c) = make_bridged_pending();
     let bad_echo = build_lacpdu_from_partner_ex(partner, 7, 2, 0x1F, MAC_M.0, 99);
     sp_c.on_rx_frame(920, Port::B, &bad_echo, hw_c);
@@ -2096,7 +2049,6 @@ fn p1_6_lacp_pending_promote_cancelled_on_sync_key_or_port_invalid() {
     let _ = sp_c.poll(930, hw_c);
     assert_ne!(sp_c.role(), EffectivePortRole::Lacp { primary: Port::A });
 
-    // Case D: Partner times out (> 3000 ms) before bridge_idle == 1 -> re-check cancels promotion!
     let (mut sp_d, mut hw_d) = make_bridged_pending();
     hw_d.smart_bcast |= BCAST_BRIDGE_IDLE;
     let _ = sp_d.poll(4_200, hw_d);
@@ -2104,7 +2056,7 @@ fn p1_6_lacp_pending_promote_cancelled_on_sync_key_or_port_invalid() {
 }
 
 #[test]
-fn p1_7_web_tcp_dup_ack_busy_pending_and_retry_accounting() {
+fn web_tcp_dup_ack_busy_pending_and_retry_accounting() {
     struct MockCb {
         snap: WebSnapshot,
         applied: u32,
@@ -2149,14 +2101,12 @@ fn p1_7_web_tcp_dup_ack_busy_pending_and_retry_accounting() {
         applied: 0,
     };
 
-    // Handshake
     let syn = build_tcp_seg(51000, 1000, 0, 0x02, &[]);
     web.on_tcp(10, MAC_M.0, our_ip, CTRL_MAC.0, peer_ip, Port::A, &syn, role, &mut fpga, &mut tx_buf, &mut cb);
     let synack = &fpga.tx_sent.last().unwrap().2;
     let srv_isn = u32::from_be_bytes([synack[38], synack[39], synack[40], synack[41]]);
     fpga.tx_sent.clear();
 
-    // Segment 1 (headers only) arrives while FPGA TX is Busy -> pure ACK deferred via ack_pending!
     let part1 = b"POST /api/config HTTP/1.1\r\nContent-Length: 19\r\n\r\n";
     let part2 = b"{\"primary\":\"aes67\"}";
     fpga.tx_ctrl_stat = TX_CTRL_STAT_SENDING;
@@ -2164,42 +2114,37 @@ fn p1_7_web_tcp_dup_ack_busy_pending_and_retry_accounting() {
     web.on_tcp(20, MAC_M.0, our_ip, CTRL_MAC.0, peer_ip, Port::A, &seg1, role, &mut fpga, &mut tx_buf, &mut cb);
     assert!(fpga.tx_sent.is_empty());
 
-    // Clear Busy: poll() flushes pending pure ACK with ack = 1001 + part1.len().
     fpga.tx_ctrl_stat = 0;
     web.poll(25, MAC_M.0, our_ip, role, &mut fpga, &mut tx_buf);
     assert_eq!(fpga.tx_sent.len(), 1);
     let ack_num = u32::from_be_bytes([fpga.tx_sent[0].2[42], fpga.tx_sent[0].2[43], fpga.tx_sent[0].2[44], fpga.tx_sent[0].2[45]]);
     assert_eq!(ack_num, 1001 + part1.len() as u32);
 
-    // Client retransmits duplicate Segment 1 -> server emits cumulative ACK without duplicating payload!
     fpga.tx_sent.clear();
     web.on_tcp(30, MAC_M.0, our_ip, CTRL_MAC.0, peer_ip, Port::A, &seg1, role, &mut fpga, &mut tx_buf, &mut cb);
     assert_eq!(fpga.tx_sent.len(), 1);
     let dup_ack = u32::from_be_bytes([fpga.tx_sent[0].2[42], fpga.tx_sent[0].2[43], fpga.tx_sent[0].2[44], fpga.tx_sent[0].2[45]]);
     assert_eq!(dup_ack, 1001 + part1.len() as u32);
 
-    // Segment 2 completes request -> clean 200 OK!
     fpga.tx_sent.clear();
     let seg2 = build_tcp_seg(51000, 1001 + part1.len() as u32, srv_isn.wrapping_add(1), 0x18, part2);
     web.on_tcp(40, MAC_M.0, our_ip, CTRL_MAC.0, peer_ip, Port::A, &seg2, role, &mut fpga, &mut tx_buf, &mut cb);
     assert_eq!(cb.applied, 1);
     assert_eq!(cb.snap.cfg.primary_proto, PrimaryProto::Aes67);
 
-    // Retransmit budget must NOT be consumed while FPGA TX is Busy!
     fpga.tx_sent.clear();
     fpga.tx_ctrl_stat = TX_CTRL_STAT_SENDING;
     for i in 0..10u32 {
         web.poll(500 + i * 450, MAC_M.0, our_ip, role, &mut fpga, &mut tx_buf);
     }
     assert!(fpga.tx_sent.is_empty());
-    // Clear Busy (within idle timeout) -> retransmit still succeeds because Busy did not burn retries!
     fpga.tx_ctrl_stat = 0;
     web.poll(4_900, MAC_M.0, our_ip, role, &mut fpga, &mut tx_buf);
     assert_eq!(fpga.tx_sent.len(), 1, "Busy polls must not burn TCP retransmit retry budget");
 }
 
 #[test]
-fn p1_8_web_multi_session_config_save_and_value_idempotency() {
+fn web_multi_session_config_save_and_value_idempotency() {
     let mut app = S32App::new_const();
     let mut fpga = DualBankFakeFpga::new();
     let mut board = TriMockBoard::new();
@@ -2242,26 +2187,22 @@ fn p1_8_web_multi_session_config_save_and_value_idempotency() {
         app.web.reset();
     };
 
-    // Browser A posts seq=1 -> switches to AES67.
     push_http(&mut fpga, &mut app, &mut board, 52001, "{\"seq\":1,\"primary\":\"aes67\"}");
     assert_eq!(app.config().primary_proto, PrimaryProto::Aes67);
     let writes_after_a = board.flash.program_calls;
 
-    // Browser B ALSO starts at seq=1 with a DIFFERENT config (AES50) -> MUST apply, not fake duplicate!
     push_http(&mut fpga, &mut app, &mut board, 52002, "{\"seq\":1,\"primary\":\"aes50\"}");
     assert_eq!(app.config().primary_proto, PrimaryProto::Aes50);
     let writes_after_b = board.flash.program_calls;
     assert!(writes_after_b > writes_after_a);
 
-    // Repeating identical config relies on ConfigStore::apply value-equality idempotency (no redundant Flash write).
     push_http(&mut fpga, &mut app, &mut board, 52003, "{\"primary\":\"aes50\"}");
     assert_eq!(board.flash.program_calls, writes_after_b, "identical config must not trigger redundant Flash write");
 }
 
 #[test]
-fn p2_2_aes67_rx_latency_alignment_validation() {
+fn aes67_rx_latency_alignment_validation() {
     let mut cfg = DeviceConfig::DEFAULT;
-    // Non-multiple of 4 (e.g. 67) must be rejected so runtime applied_cfg, HW reg, and Flash match identically.
     cfg.aes67_rx_slots[0].latency_samples = 67;
     assert_eq!(cfg.validate(), Err(ConfigError::InvalidAes67Rx));
 
@@ -2355,7 +2296,6 @@ fn status_leds_modes_standby_fault_and_identify_chase() {
     let mut leds = StatusLeds::new();
     let up_ab = LinkStatus { a_up: true, b_up: true };
 
-    // 1. Both down -> both off.
     assert_eq!(
         leds.update(
             0,
@@ -2372,7 +2312,6 @@ fn status_leds_modes_standby_fault_and_identify_chase() {
         pack_led_mask(LED_OFF, LED_OFF)
     );
 
-    // 2. Manual Policy standby: active Port A blinks yellow on traffic, standby Port B stays solid yellow.
     let policy_role = EffectivePortRole::ActiveStandby {
         active: Port::A,
         reason: StandbyReason::Policy,
@@ -2403,7 +2342,6 @@ fn status_leds_modes_standby_fault_and_identify_chase() {
         },
     );
     assert_eq!(m1, pack_led_mask(LED_YELLOW, LED_YELLOW));
-    // After traffic stops (>120 ms), active A returns to solid yellow.
     let m2 = leds.update(
         250,
         LedInput {
@@ -2418,7 +2356,6 @@ fn status_leds_modes_standby_fault_and_identify_chase() {
     );
     assert_eq!(m2, pack_led_mask(LED_YELLOW, LED_YELLOW));
 
-    // 3. Single(A) with B physically linked: B stays solid yellow (no blink even with traffic).
     let m_single = leds.update(
         300,
         LedInput {
@@ -2433,7 +2370,6 @@ fn status_leds_modes_standby_fault_and_identify_chase() {
     );
     assert_eq!(m_single, pack_led_mask(LED_YELLOW, LED_YELLOW));
 
-    // 4. Fault standby (LacpLost / LoopEcho / etc.): inactive port is solid red, active stays yellow.
     for reason in [
         StandbyReason::LoopEcho,
         StandbyReason::DupBcast,
@@ -2459,7 +2395,6 @@ fn status_leds_modes_standby_fault_and_identify_chase() {
         );
     }
 
-    // 5. AES50 on Port B ignores ETH PHY link_up: green when locked & fresh, red when trial or unlocked.
     let a50_locked = EffectivePortRole::Aes50 {
         aes50_port: Port::B,
         eth_port: Port::A,
@@ -2517,7 +2452,6 @@ fn status_leds_modes_standby_fault_and_identify_chase() {
         pack_led_mask(LED_YELLOW, LED_RED)
     );
 
-    // 6. Global PLL fault overrides normal colors to double red.
     assert_eq!(
         leds.update(
             460,
@@ -2534,7 +2468,6 @@ fn status_leds_modes_standby_fault_and_identify_chase() {
         LED_FAULT_BOTH
     );
 
-    // 7. Identify overrides everything with 3-step R/Y/G offset chase across u32 wrap, then restores.
     let t0 = 0xFFFF_FF80u32;
     let chase_in = LedInput {
         role: a50_locked,
@@ -2549,7 +2482,6 @@ fn status_leds_modes_standby_fault_and_identify_chase() {
     assert_eq!(leds.update(t0.wrapping_add(120), chase_in), pack_led_mask(LED_YELLOW, LED_RED));
     assert_eq!(leds.update(t0.wrapping_add(240), chase_in), pack_led_mask(LED_GREEN, LED_YELLOW));
     assert_eq!(leds.update(t0.wrapping_add(360), chase_in), pack_led_mask(LED_RED, LED_GREEN));
-    // Exit Identify -> immediately back to live port state.
     assert_eq!(
         leds.update(
             t0.wrapping_add(390),
@@ -2574,7 +2506,6 @@ fn mute_all_button_forces_muted_and_dig_mute_until_release_delay() {
     let mut app = S32App::new_const();
     app.init(DsproS32::new(MAC_M), MAC_M, &mut fpga, &mut board);
 
-    // Put device into AES67 primary with internal clock so outputs become Running after 500 ms.
     let mut cfg = *app.config();
     cfg.primary_proto = PrimaryProto::Aes67;
     cfg.clock_mode = ClockMode::Internal;
@@ -2596,7 +2527,6 @@ fn mute_all_button_forces_muted_and_dig_mute_until_release_delay() {
     assert_eq!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
     assert_eq!(fpga.tri_ctrl & TRI_IN_MUTE, 0);
 
-    // Holding PB11 immediately enters MuteState::Muted and asserts both TRI_DIG_MUTE and TRI_IN_MUTE.
     board.mute_btn = true;
     board.ms = 660;
     app.poll(&mut fpga, &mut board);
@@ -2604,7 +2534,6 @@ fn mute_all_button_forces_muted_and_dig_mute_until_release_delay() {
     assert_ne!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
     assert_ne!(fpga.tri_ctrl & TRI_IN_MUTE, 0);
 
-    // Releasing PB11 holds both output and input mute for UNMUTE_DELAY_MS (500 ms) before restoring Running.
     board.mute_btn = false;
     board.ms = 670;
     app.poll(&mut fpga, &mut board);
@@ -2623,27 +2552,24 @@ fn mute_all_button_forces_muted_and_dig_mute_until_release_delay() {
 
 #[test]
 fn multi_rate_caps_timebase_servo_ptp_and_smart_port_interlock() {
-    // 1. DSPro StageGrid 4000 v2 profile advertises all 4 standard SoundGrid rates.
     let dev = DsproS32::new(MAC_M);
     assert_eq!(
         dev.hardware_profile().caps.active_rates(),
         &[44_100, 48_000, 88_200, 96_000]
     );
 
-    // 2. TickClock exact conversion in both 48/96 kHz (49.152 MHz) and 44.1/88.2 kHz (45.1584 MHz).
     let mut clk = TickClock::new();
     clk.reset(0);
     assert_eq!(clk.advance(49_152_000), 1_000_000);
     clk.set_44k1(true);
     assert_eq!(clk.advance(49_152_000 + 45_158_400), 2_000_000);
     assert_eq!(clk.us_at(49_152_000 + 45_158_400 - 45_158), 1_999_000);
-    // 2^32-tick jump at 45.1584 MHz: floor((2^32 + 45_158_400) * 625 / 28224) = 96_108_934 us.
+    // 2^32-tick jump at 45.1584 MHz: floor(2^32 * 625 / 28224) = 95_108_934 us.
     let big = 49_152_000 + 45_158_400 + (1u64 << 32);
     assert_eq!(clk.advance(big), 2_000_000 + 95_108_934);
     clk.set_44k1(false);
     assert_eq!(clk.advance(big + 49_152_000), 2_000_000 + 95_108_934 + 1_000_000);
 
-    // 3. ClockServo adapts nominal NCO step and ticks/sample (1024 vs 512) across all 4 rates.
     let mut servo = ClockServo::new();
     servo.enter_soe();
     for (rate, exp_nom, tps) in [
@@ -2655,7 +2581,6 @@ fn multi_rate_caps_timebase_servo_ptp_and_smart_port_interlock() {
         servo.set_sample_rate(rate);
         assert_eq!(servo.step(), exp_nom, "rate={rate}");
         assert_eq!(servo.on_master_beacon(1_000_000, 500), BeaconOutcome::Referenced);
-        // Feed 5 exact 100 ms beacons (GAINS_ACQUIRE.window = 5): 0 tick error -> nominal step unchanged.
         let samples_100ms = rate / 10;
         let mut last = BeaconOutcome::Ignored;
         for k in 1..=5u32 {
@@ -2665,7 +2590,6 @@ fn multi_rate_caps_timebase_servo_ptp_and_smart_port_interlock() {
         assert!(matches!(last, BeaconOutcome::Step(s) if s == exp_nom), "rate={rate} out={last:?}");
     }
 
-    // 4. PtpEngine exact tick-to-ns and RTP timestamp scaling for all 4 rates.
     let mut ptp = PtpEngine::new();
     ptp.init(MAC_M.0, 0, true);
     for (rate, ticks_per_sec) in [
@@ -2681,7 +2605,6 @@ fn multi_rate_caps_timebase_servo_ptp_and_smart_port_interlock() {
         ptp.init(MAC_M.0, 0, true);
     }
 
-    // 5. SmartPortManager blocks AES50 policy & detection while non-48 kHz, and re-enables at 48 kHz.
     let mut sp = SmartPortManager::new();
     sp.init(MAC_M.0, PortPolicy::Aes50OnA, false);
     let hw_a50 = PortHwState {
@@ -2699,7 +2622,6 @@ fn multi_rate_caps_timebase_servo_ptp_and_smart_port_interlock() {
     assert!(!d_96.aes50_en && !d_96.aes50_clk_rx_en && !d_96.probe_clk_en_a && !d_96.probe_clk_en_b);
     assert!(sp.role().aes50_info().is_none());
 
-    // AutoSafe must also ignore AES50 clocks/candidates while non-48 kHz.
     sp.init(MAC_M.0, PortPolicy::AutoSafe, false);
     sp.set_aes50_allowed(false);
     let _ = sp.poll(300, hw_a50);
@@ -2707,7 +2629,6 @@ fn multi_rate_caps_timebase_servo_ptp_and_smart_port_interlock() {
     assert!(!d_auto.aes50_en && !d_auto.aes50_clk_rx_en && !d_auto.probe_clk_en_a);
     assert!(sp.role().aes50_info().is_none());
 
-    // Re-allowing 48 kHz restores AES50 detection/enable.
     sp.set_aes50_allowed(true);
     sp.set_policy(PortPolicy::Aes50OnA, false);
     let d_back = sp.poll(4_100, hw_a50);
@@ -2722,7 +2643,6 @@ fn multi_rate_app_sg_switch_and_aes50_48k_lock() {
     app.init(DsproS32::new(MAC_M), MAC_M, &mut fpga, &mut board);
     assert_eq!(app.sample_rate_hz(), 48_000);
 
-    // Claim and announce an external SoundGrid clock master so subsequent sync.beacons drive rate updates.
     fpga.push_rx(
         Port::A,
         make_sg_frame(CTRL_MAC, MAC_M, ctrl_hdr(SVC_DEV, SVC_VER_DEV, OP_DEV_CLAIM, 1), &[]),
@@ -2763,7 +2683,6 @@ fn multi_rate_app_sg_switch_and_aes50_48k_lock() {
         fpga.push_rx(Port::A, make_sg_frame(SGS_MAC, Mac([0xFF; 6]), hdr, &b));
     };
 
-    // Switch to 96 kHz via SoundGrid master beacon.
     push_beacon(&mut fpga, 10_000, 96_000, 2);
     board.ms = 200;
     fpga.tick += 4_915_200;
@@ -2781,7 +2700,6 @@ fn multi_rate_app_sg_switch_and_aes50_48k_lock() {
         board.conv_reinits
     );
 
-    // Switch to 44.1 kHz.
     push_beacon(&mut fpga, 20_000, 44_100, 3);
     board.ms = 300;
     fpga.tick += 4_915_200;
@@ -2792,7 +2710,6 @@ fn multi_rate_app_sg_switch_and_aes50_48k_lock() {
     assert_eq!(fpga.tri_ctrl & (TRI_RATE_DBL | TRI_RATE_44K1), TRI_RATE_44K1);
     assert_eq!(fpga.tri_ctrl & TRI_AES50_CLK_RX_EN, 0);
 
-    // Switch to 88.2 kHz.
     push_beacon(&mut fpga, 30_000, 88_200, 4);
     board.ms = 400;
     fpga.tick += 4_515_840;
@@ -2803,7 +2720,6 @@ fn multi_rate_app_sg_switch_and_aes50_48k_lock() {
     assert_eq!(fpga.tri_ctrl & (TRI_RATE_DBL | TRI_RATE_44K1), TRI_RATE_DBL | TRI_RATE_44K1);
     assert_eq!(fpga.tri_ctrl & TRI_AES50_CLK_RX_EN, 0);
 
-    // Switching primary protocol to AES50 immediately snaps rate back to 48 kHz (even before next poll) and locks it there.
     let mut cfg = *app.config();
     cfg.primary_proto = PrimaryProto::Aes50;
     app.set_device_config(cfg, &mut fpga, &mut board).unwrap();
@@ -2818,7 +2734,6 @@ fn multi_rate_app_sg_switch_and_aes50_48k_lock() {
     assert_eq!(fpga.tri_ctrl & (TRI_RATE_DBL | TRI_RATE_44K1), 0);
     assert_ne!(fpga.tri_ctrl & TRI_AES50_CLK_RX_EN, 0);
 
-    // A 96 kHz SG beacon while AES50 is primary must not change the hardware rate.
     push_beacon(&mut fpga, 40_000, 96_000, 5);
     board.ms = 600;
     fpga.tick += 4_915_200;

@@ -174,14 +174,12 @@ impl Aes50Aux {
             return None;
         }
 
-        // 1. Check overflow or gap sticky flags first and discard partial RX frame cleanly.
         let peek0 = fpga.aes50_aux_rx_peek();
         if (stat & SMART_AUX_RX_OVF) != 0 || (peek0 & AUX_RX_GAP_STICKY) != 0 {
             self.reset_rx();
             fpga.write_smart_clr(SMART_CLR_AUX_OVF);
         }
 
-        // 2. Drain bounded bytes from hardware Aux RX FIFO.
         let mut committed = None;
         for _ in 0..48 {
             let v = fpga.aes50_aux_rx_peek();
@@ -200,7 +198,6 @@ impl Aes50Aux {
             }
         }
 
-        // 3. 1 Hz TX (0x05 16 B then 0x10 408 B) using aux_tx_commit on final byte.
         let tx_busy = (stat & SMART_AUX_TX_BUSY) != 0;
         if !tx_busy && (bcast & BCAST_A50_FRESH_OK) != 0 {
             if self.tx_phase == 0 && now_ms.wrapping_sub(self.last_tx_ms) >= AUX_TX_PERIOD_MS {
@@ -221,7 +218,6 @@ impl Aes50Aux {
         committed
     }
 
-    /// Feed one RX byte into the streaming reassembler.
     pub fn feed_rx_byte(&mut self, b: u8, allow_commit: bool) -> Option<AuxPreampCommit> {
         match self.rx_state {
             RxState::WaitSof => {

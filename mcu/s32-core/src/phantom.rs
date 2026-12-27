@@ -85,9 +85,7 @@ impl PhantomRamp {
     /// Apply due changes; returns the new applied mask when it changed.
     pub fn poll(&mut self, now_ms: u32) -> Option<u32> {
         let before = self.applied;
-        // Off: immediately.
         self.applied &= self.want;
-        // On: rate limited.
         let due = match self.last_on_ms {
             None => true,
             Some(t) => now_ms.wrapping_sub(t) >= self.slot_ms,

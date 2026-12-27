@@ -972,13 +972,11 @@ impl SmartPortManager {
         };
     }
 
-    /// Periodic poll; returns desired FPGA register directives.
     pub fn poll(&mut self, now_ms: u32, hw: PortHwState) -> PortHwDirectives {
         let prev_links = self.links;
         self.links = hw.links;
         let links_changed = prev_links != hw.links;
 
-        // 1. Hardware safety breakers (microsecond HW kill -> latch breaker + lock ActiveStandby).
         let echo = (hw.smart_bcast & BCAST_PROBE_ECHO_LOCK) != 0;
         let dup = (hw.smart_stat & SMART_DUP_BCAST_ALERT) != 0;
         let flap = (hw.smart_stat & SMART_SW_FLAP_ALERT) != 0;
@@ -1010,7 +1008,6 @@ impl SmartPortManager {
             }
         }
 
-        // 2. Link-down handling resets breaker/ever_running locks and immediately fails over.
         if links_changed {
             if !hw.links.a_up {
                 self.lacp_partner[0].seen = false;
@@ -1032,7 +1029,6 @@ impl SmartPortManager {
             }
         }
 
-        // 3. Explicit non-AutoSafe policies.
         match self.policy {
             PortPolicy::SingleA => {
                 self.active_port = Port::A;
@@ -1121,7 +1117,6 @@ impl SmartPortManager {
             PortPolicy::AutoSafe => {}
         }
 
-        // 4. AutoSafe A/B symmetric state machine.
         let eth_a = (hw.smart_bcast & BCAST_ETH_SEEN_A) != 0;
         let eth_b = (hw.smart_bcast & BCAST_ETH_SEEN_B) != 0;
         if !self.active_fixed {
@@ -1141,12 +1136,10 @@ impl SmartPortManager {
             self.active_fixed = false;
         }
 
-        // Handle AES50 passive & active detection on either A or B.
         if self.poll_aes50_detect(now_ms, hw) {
             return self.build_directives(hw);
         }
 
-        // Single-link mode when only one port is up.
         if !(hw.links.a_up && hw.links.b_up) {
             let p = if hw.links.b_up && !hw.links.a_up { Port::B } else { Port::A };
             self.active_port = p;
@@ -1154,7 +1147,6 @@ impl SmartPortManager {
             return self.build_directives(hw);
         }
 
-        // Both links are up: maintain LACP timers + pending bridge-drain promotion.
         if links_changed {
             self.dual_since_ms = now_ms;
             self.retry_count = 0;
@@ -1165,7 +1157,6 @@ impl SmartPortManager {
             return self.build_directives(hw);
         }
 
-        // Advance DHCP / ARP classification timeouts.
         match self.phase {
             ProbePhase::Idle => {
                 self.dual_since_ms = now_ms;
@@ -1236,7 +1227,6 @@ impl SmartPortManager {
             }
             ProbePhase::ArpActiveVerify { idx, started_ms, .. } => {
                 if now_ms.wrapping_sub(started_ms) >= ARP_PROBE_TIMEOUT_MS {
-                    // Target answered neither port -> advance to next target in pool.
                     self.start_arp_sec(now_ms, idx + 1, hw.ctrl_drops);
                 }
             }
@@ -1250,8 +1240,7 @@ impl SmartPortManager {
         if !(hw.links.a_up && hw.links.b_up) {
             return;
         }
-        // Complete deferred LACP promotion once bridge has drained to bridge_idle == 1,
-        // re-verifying full live Actor/Partner eligibility before committing.
+        // Complete deferred LACP promotion once bridge drains to bridge_idle == 1.
         if self.pending_lacp_promote {
             if !self.lacp_partner_confirmed(now_ms) {
                 self.pending_lacp_promote = false;
@@ -1266,7 +1255,6 @@ impl SmartPortManager {
             }
         }
 
-        // Check Short-Timeout expiry and live eligibility on running LACP.
         if matches!(self.role, EffectivePortRole::Lacp { .. }) && !self.lacp_partner_confirmed(now_ms) {
             self.lacp_actor_state = [LACP_ACT_ACTIVITY | LACP_ACT_SHORT_TO | LACP_ACT_AGG; 2];
             self.lock_standby(StandbyReason::LacpLost);
@@ -1300,7 +1288,6 @@ impl SmartPortManager {
         let a50_active = (hw.smart_bcast & BCAST_AES50_ACTIVE) != 0;
         let cutover_busy = (hw.smart_bcast & BCAST_CUTOVER_BUSY) != 0;
 
-        // Already locked into AES50 on a port: stay until link drops.
         if let EffectivePortRole::Aes50 { aes50_port, trial: false, .. } = self.role {
             if !self.link_up(aes50_port) {
                 self.a50_probe = Aes50ProbeState::Detaching { next_try_ms: now_ms.wrapping_add(500) };
