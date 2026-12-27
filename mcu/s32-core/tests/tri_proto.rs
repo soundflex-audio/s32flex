@@ -2753,6 +2753,7 @@ fn multi_rate_app_sg_switch_and_aes50_48k_lock() {
             config_token: 0,
             transition_state: 0,
             transition_value: 0,
+            ..SyncBeacon::default()
         }
         .encode_body(&mut b)
         .unwrap();

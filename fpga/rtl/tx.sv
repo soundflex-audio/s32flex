@@ -19,6 +19,10 @@ module tx_port #(parameter PORT = 0)(
  input beacon_en,
  input beacon_vlan,
  input beacon_port,
+ input beacon_sticky,
+ input act_armed,
+ input [31:0] shadow_token,
+ input [31:0] act_st,
  input rate_dbl,
  input rate_44k1,
  input [31:0] trans_state,
@@ -37,6 +41,7 @@ module tx_port #(parameter PORT = 0)(
  input [7:0] ctrl_data,
  output reg ctrl_done,
  output ctrl_sfd_pulse,
+ output reg beacon_sent,
  input arb_grant_sg,
  input arb_grant_ctrl,
  output sg_req,
@@ -47,7 +52,7 @@ module tx_port #(parameter PORT = 0)(
  output reg [31:0] lost,
  output reg [31:0] frames
 );
- initial begin ctrl_done = 0; tx = 0; lost = 0; frames = 0; end
+ initial begin ctrl_done = 0; beacon_sent = 0; tx = 0; lost = 0; frames = 0; end
  `include "common.vh"
 
  (* ram_style = "distributed" *) reg [9:0]  desc[0:15];
@@ -69,7 +74,9 @@ module tx_port #(parameter PORT = 0)(
  reg [2:0] scan = 0, rr = 0, cur_stream = 0;
  reg frame_bank = 0;
 
- reg [31:0] stamp = 0, beat_stamp = 0, session = 0, transition = 0, value = 0;
+ reg [31:0] stamp = 0, session = 0, transition = 0, value = 0;
+ reg [31:0] next_tok_b = 0, act_at_b = 32'd1;
+ reg        sticky_b = 0;
  reg [5:0]  base = 0;
  reg beacon_pending = 0;
  reg [47:0] dst = 0, src = 0;
@@ -159,8 +166,10 @@ module tx_port #(parameter PORT = 0)(
      12'd52: octet = rate_44k1 ? (rate_dbl ? 8'h88 : 8'h44) : (rate_dbl ? 8'h00 : 8'h80);
      12'd53: octet = rate_44k1 ? (rate_dbl ? 8'h58 : 8'hac) : (rate_dbl ? 8'h77 : 8'hbb);
      12'd54: octet = {7'd0, rate_dbl};
+     12'd56: octet = {7'd0, sticky_b};
      12'd64, 12'd65, 12'd66, 12'd67: octet = session[ix[1:0] * 8 +: 8];
-     12'd72: octet = 8'd1;
+     12'd68, 12'd69, 12'd70, 12'd71: octet = next_tok_b[ix[1:0] * 8 +: 8];
+     12'd72, 12'd73, 12'd74, 12'd75: octet = act_at_b[ix[1:0] * 8 +: 8];
      12'd76, 12'd77, 12'd78, 12'd79: octet = transition[ix[1:0] * 8 +: 8];
      12'd80, 12'd81, 12'd82, 12'd83: octet = value[ix[1:0] * 8 +: 8];
      default: octet = 8'd0;
@@ -213,7 +222,8 @@ module tx_port #(parameter PORT = 0)(
  end
 
  always @(posedge clk) begin
-  ctrl_done <= 1'b0;
+  ctrl_done   <= 1'b0;
+  beacon_sent <= 1'b0;
   if (do_chk_rd) chk_pend <= 1'b0;
 
   // Shadow-bank stream table writes (always target ~active_bank) + symmetric diff tracking
@@ -257,7 +267,6 @@ module tx_port #(parameter PORT = 0)(
    beacon_pending <= 1'b0;
   end else if (beat && beacon_en && tx_en && (beacon_port == PORT[0])) begin
    beacon_pending <= 1'b1;
-   beat_stamp     <= now;
   end else if (!beacon_en || !tx_en || (beacon_port != PORT[0])) begin
    beacon_pending <= 1'b0;
   end
@@ -300,13 +309,22 @@ module tx_port #(parameter PORT = 0)(
    if (arb_grant_sg) begin
     if (beacon_rdy) begin
      beacon_pending <= 1'b0;
+     beacon_sent    <= 1'b1;
      beacon         <= 1'b1;
      tagged_b       <= beacon_vlan;
      dst            <= 48'hffffffffffff;
      length         <= beacon_vlan ? 12'd88 : 12'd84;
-     stamp          <= beat_stamp;
-     transition     <= trans_state;
-     value          <= trans_value;
+     stamp          <= now;
+     sticky_b       <= beacon_sticky;
+     next_tok_b     <= act_armed ? shadow_token : 32'd0;
+     act_at_b       <= act_armed ? act_st       : 32'd1;
+     if (trans_state == 32'd5 && !act_armed) begin
+      transition <= 32'd0;
+      value      <= 32'd1;
+     end else begin
+      transition <= trans_state;
+      value      <= trans_value;
+     end
     end else begin
      waitq[rr]  <= 1'b0;
      shortq[rr] <= 1'b0;
@@ -333,7 +351,10 @@ module tx_port #(parameter PORT = 0)(
   if (busy) begin
    dibit <= dibit + 2'd1;
    // Latch exact sample_time at SFD end (right before byte 0 enters the wire)
-   if (pos == 12'hfff && dibit == 2'd3) patch_st <= now;
+   if (pos == 12'hfff && dibit == 2'd3) begin
+    patch_st <= now;
+    if (beacon) stamp <= now;
+   end
    if (dibit == 2'd3) begin
     // Commit prefetched sample right before byte 0 of sample enters delay stage
     if (!raw && !beacon && !pos[11] && ((pos == 12'd47) || ((pos >= 12'd48) && (pos[1:0] == 2'd3)))) begin

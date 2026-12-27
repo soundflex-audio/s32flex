@@ -562,22 +562,39 @@ module top(
   end
  end
 
+ wire beacon_sent_a, beacon_sent_b;
+ reg  beacon_en_d = 0;
+ reg  [1:0] beacon_sticky_cnt = 0;
+ always @(posedge clk) begin
+  beacon_en_d <= ctrl[0];
+  if (!ctrl[0]) begin
+   beacon_sticky_cnt <= 2'd0;
+  end else if (!beacon_en_d) begin
+   beacon_sticky_cnt <= (beacon_sent_a || beacon_sent_b) ? 2'd1 : 2'd2;
+  end else if ((beacon_sent_a || beacon_sent_b) && (beacon_sticky_cnt != 2'd0)) begin
+   beacon_sticky_cnt <= beacon_sticky_cnt - 2'd1;
+  end
+ end
+ wire beacon_sticky_now = (ctrl[0] && !beacon_en_d) || (beacon_sticky_cnt != 2'd0);
+
  wire tx_cfg_wr = wr && (wr_addr[14:7] == 8'h02); // 0x0100..0x017F
  tx_port #(.PORT(0)) porta(
   clk, port_a_eth_tx_ok, st_jam, now, phys_now[5:0], active_token, active_bank, swap_pulse, mac,
-  tick, beat, ctrl[0], ctrl[1], ctrl[2], rate_dbl, rate_44k1, trans_state, trans_value,
+  tick, beat, ctrl[0], ctrl[1], ctrl[2], beacon_sticky_now, act_armed, shadow_token, act_st,
+  rate_dbl, rate_44k1, trans_state, trans_value,
   tx_cfg_wr, wr_addr[6:0], wd,
   hist_addr_a, (tdm_slot_d == 2'd0), hist_q,
-  sending && !tx_link && !tx_started, tx_bytes, tx_patch_en, tx_patch_off, ia, cb, finish_a, sfd_a,
+  sending && !tx_link && !tx_started, tx_bytes, tx_patch_en, tx_patch_off, ia, cb, finish_a, sfd_a, beacon_sent_a,
   sg_grant_a, ctrl_grant_a, sg_req_a, ctrl_req_a, tx_act_a, tx_bb_a,
   sg_tx_a, lost_a, sent_a
  );
  tx_port #(.PORT(1)) portb(
   clk, port_b_eth_tx_ok, st_jam, now, phys_now[5:0], active_token, active_bank, swap_pulse, mac,
-  tick, beat, ctrl[0], ctrl[1], ctrl[2], rate_dbl, rate_44k1, trans_state, trans_value,
+  tick, beat, ctrl[0], ctrl[1], ctrl[2], beacon_sticky_now, act_armed, shadow_token, act_st,
+  rate_dbl, rate_44k1, trans_state, trans_value,
   tx_cfg_wr, wr_addr[6:0], wd,
   hist_addr_b, (tdm_slot_d == 2'd1), hist_q,
-  sending &&  tx_link && !tx_started, tx_bytes, tx_patch_en, tx_patch_off, ib, cb, finish_b, sfd_b,
+  sending &&  tx_link && !tx_started, tx_bytes, tx_patch_en, tx_patch_off, ib, cb, finish_b, sfd_b, beacon_sent_b,
   sg_grant_b, ctrl_grant_b, sg_req_b, ctrl_req_b, tx_act_b, tx_bb_b,
   sg_tx_b, lost_b, sent_b
  );
