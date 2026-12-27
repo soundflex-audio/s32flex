@@ -136,9 +136,11 @@ module dl32_dac(
  output lrck,
  output reg [7:0] sd
 );
- assign mclk = dbl ? phase[0] : phase[1]; // 256 fs
- assign bclk = dbl ? phase[2] : phase[3]; // 64 fs
- assign lrck = dbl ? phase[8] : phase[9]; // fs (L=0, R=1)
+ wire [9:0] p_next = (dbl ? (phase[8:0] == 9'h1ff) : (phase == 10'h3ff)) ? 10'd0 : (phase + 10'd1);
+ reg mclk_q = 0, bclk_q = 0, lrck_q = 0;
+ assign mclk = mclk_q; // 256 fs
+ assign bclk = bclk_q; // 64 fs
+ assign lrck = lrck_q; // fs (L=0, R=1)
 
  wire bclk_fall = dbl ? (&phase[2:0]) : (&phase[3:0]);
  wire lrck_edge = dbl ? (&phase[7:0]) : (&phase[8:0]);
@@ -152,6 +154,9 @@ module dl32_dac(
   for (lane = 0; lane < 8; lane = lane + 1) shift[lane] = 0;
  end
  always @(posedge clk) begin
+  mclk_q <= dbl ? p_next[0] : p_next[1];
+  bclk_q <= dbl ? p_next[2] : p_next[3];
+  lrck_q <= dbl ? p_next[8] : p_next[9];
   if (mute) begin
    for (lane = 0; lane < 16; lane = lane + 1) words[lane] <= 0;
    for (lane = 0; lane < 8; lane = lane + 1) shift[lane] <= 0;

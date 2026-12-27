@@ -41,6 +41,7 @@ module top(
  output AES3_B_TXM,
  output ADAT1_TX,
  output ADAT2_TX,
+ output [3:0] STOCK_HI,
  output phy_rst_n_out,
  output phy_mdc_out,
  inout phy_mdio,
@@ -51,6 +52,7 @@ module top(
  input aes50a_rmii_crs_dv_in,
  input aes50a_rmii_rxd_0_in,
  input aes50a_rmii_rxd_1_in,
+ input aes50a_rmii_rx_er_in,
  input aes50a_clk1_rx_in,
  output aes50a_clk1_rx_nen_out,
  output aes50a_clk1_tx_en_out,
@@ -66,6 +68,7 @@ module top(
  input aes50b_rmii_crs_dv_in,
  input aes50b_rmii_rxd_0_in,
  input aes50b_rmii_rxd_1_in,
+ input aes50b_rmii_rx_er_in,
  input aes50b_clk1_rx_in,
  output aes50b_clk1_rx_nen_out,
  output aes50b_clk1_tx_en_out,
@@ -76,6 +79,9 @@ module top(
  output aes50b_clk2_tx_out
 );
  `include "regs.vh"
+
+ // Stock S32/DL32 3.1 bitstream drives D2/E2/F2/E19 statically HIGH (LVCMOS33 8 mA).
+ assign STOCK_HI = 4'b1111;
 
  wire clk_50MHz, sys, lock, done;
  wire clk = clk_50MHz;
@@ -93,14 +99,15 @@ module top(
 
  // All back-panel outputs (XLR, ADAT1/2, AES3 A/B, UltraNet P16 A/B) are driven by `outputs`.
 
- // Dual RMII pads pinned to ECP5 SIOLOGIC
- wire [2:0] ra, rb, ta, tb;
+ // Dual RMII pads pinned to ECP5 SIOLOGIC (bit 3 = RX_ER, bit 2 = CRS_DV, bits 1:0 = RXD)
+ wire [3:0] ra, rb;
+ wire [2:0] ta, tb;
  pads ioa(clk,
-  {aes50a_rmii_crs_dv_in, aes50a_rmii_rxd_1_in, aes50a_rmii_rxd_0_in}, ra,
+  {aes50a_rmii_rx_er_in, aes50a_rmii_crs_dv_in, aes50a_rmii_rxd_1_in, aes50a_rmii_rxd_0_in}, ra,
   ta, {aes50a_rmii_tx_en_out, aes50a_rmii_txd_1_out, aes50a_rmii_txd_0_out},
   aes50a_rmii_clk_out);
  pads iob(clk,
-  {aes50b_rmii_crs_dv_in, aes50b_rmii_rxd_1_in, aes50b_rmii_rxd_0_in}, rb,
+  {aes50b_rmii_rx_er_in, aes50b_rmii_crs_dv_in, aes50b_rmii_rxd_1_in, aes50b_rmii_rxd_0_in}, rb,
   tb, {aes50b_rmii_tx_en_out, aes50b_rmii_txd_1_out, aes50b_rmii_txd_0_out},
   aes50b_rmii_clk_out);
 
@@ -120,15 +127,23 @@ module top(
  );
 
  // TDM8 converter clocks (MCLK = BCLK = 256*Fs: 12.288/11.2896 MHz 1x, 24.576/22.5792 MHz 2x)
- assign AD_BCLK = dbl_aud ? phase[0] : phase[1];
- assign AD_MCLK = dbl_aud ? phase[0] : phase[1];
- assign DA_BCLK = dbl_aud ? phase[0] : phase[1];
- assign DA_MCLK = dbl_aud ? phase[0] : phase[1];
+ // Registered lookahead from phase[1:0] preserves exact zero-cycle phase alignment with phase[1]/phase[0]
+ // while eliminating combinational mux glitches and minimizing clock-to-out skew.
+ wire conv_clk_next = dbl_aud ? ~phase[0] : (phase[1] ^ phase[0]);
+ (* keep = "true" *) reg ad_bclk_q = 0, ad_mclk_q = 0, da_bclk_q = 0, da_mclk_q = 0;
  reg fs = 0;
  always @(posedge PLL_OUT) begin
+  ad_bclk_q <= conv_clk_next;
+  ad_mclk_q <= conv_clk_next;
+  da_bclk_q <= conv_clk_next;
+  da_mclk_q <= conv_clk_next;
   if (dbl_aud ? (phase == 10'd509) : (phase == 10'd1019)) fs <= 1'b1;
   if (dbl_aud ? (phase == 10'd253) : (phase == 10'd507))  fs <= 1'b0;
  end
+ assign AD_BCLK  = ad_bclk_q;
+ assign AD_MCLK  = ad_mclk_q;
+ assign DA_BCLK  = da_bclk_q;
+ assign DA_MCLK  = da_mclk_q;
  assign AD_FSYNC = fs;
  assign DA_FSYNC = fs;
 
@@ -660,7 +675,7 @@ module top(
   eth_seen_a, eth_seen_b, pll_lock_n, clk_active_aes50, ring_clearing,
   port_a_idle48, port_b_idle48,
   (arb_a == ARB_IDLE), (arb_b == ARB_IDLE),
-  ra, rb,
+  ra[2:0], rb[2:0],
   aes50a_clk1_rx_in, aes50a_clk2_rx_in, aes50b_clk1_rx_in, aes50b_clk2_rx_in,
   hist_addr_a50, (tdm_slot == 2'd3), (tdm_slot_d == 2'd3), hist_pcm_q,
   clr_a50_cnt, clr_aux_rx,

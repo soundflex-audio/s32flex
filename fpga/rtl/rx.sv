@@ -6,7 +6,7 @@ module ingress(
  input en,
  input flush,
  input [47:0] mac,
- input [2:0] rx,
+ input [3:0] rx,
  input [63:0] gray64,
  input [10:0] index,
  input pop,
@@ -58,7 +58,7 @@ module ingress(
  reg [63:0] sof = 0;
  reg [1:0] part = 0;
  reg [7:0] sh = 0;
- reg frame = 0, len_over = 0, buf_over = 0;
+ reg frame = 0, len_over = 0, buf_over = 0, rx_err_r = 0;
  reg [4:0] pre = 0;
 
  assign ok_mcast      = dst_mcast_r;
@@ -85,22 +85,24 @@ module ingress(
   sh <= byte_in;
 
   if (flush) begin
-   head  <= tail;
-   frame <= 1'b0;
-   pre   <= 5'd0;
+   head     <= tail;
+   frame    <= 1'b0;
+   pre      <= 5'd0;
+   rx_err_r <= 1'b0;
   end else if (!frame) begin
    if (!en) begin
     pre <= 0;
-   end else if (rx == 3'b101) begin
+   end else if (rx[2:0] == 3'b101 && !rx[3]) begin
     if (pre != 5'd31) pre <= pre + 5'd1;
    end else begin
     pre <= 0;
-    if (rx == 3'b111 && pre >= 5'd7) begin
+    if (rx[2:0] == 3'b111 && !rx[3] && pre >= 5'd7) begin
      frame    <= 1'b1;
      count    <= 0;
      part     <= 0;
      len_over <= 1'b0;
      buf_over <= 1'b0;
+     rx_err_r <= 1'b0;
      crc      <= 32'hffffffff;
      sof      <= gray64;
      sw_sof   <= 1'b1;
@@ -110,7 +112,7 @@ module ingress(
    frame <= 1'b0;
    if (!en) begin
     sw_eof_bad <= 1'b1;
-   end else if (len_over || part != 2'd1 || count < 11'd64 || crc_hold != 32'hdebb20e3) begin
+   end else if (len_over || rx_err_r || part != 2'd1 || count < 11'd64 || crc_hold != 32'hdebb20e3) begin
     sw_eof_bad <= 1'b1;
     if (len_over) drops <= drops + 32'd1;
     else          bad   <= bad + 32'd1;
@@ -134,6 +136,7 @@ module ingress(
   end else begin
    part <= part + 2'd1;
    crc  <= crc2(crc, rx[1:0]);
+   if (rx[3]) rx_err_r <= 1'b1;
    if (part == 2'd3) begin
     crc_hold <= crc2(crc, rx[1:0]);
     if (count >= 11'd1522) begin
@@ -192,8 +195,8 @@ module receiver(
  input en_b,
  input flush_a,
  input flush_b,
- input [2:0] ra,
- input [2:0] rb,
+ input [3:0] ra,
+ input [3:0] rb,
  input [63:0] gray64,
  input [31:0] now,
  input [31:0] active_token,
