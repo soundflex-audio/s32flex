@@ -118,7 +118,8 @@ pub static __VECTORS: [Vector; 16 + NUM_IRQ] = {
     v[8] = z;
     v[9] = z;
     v[10] = z;
-    v[13] = z; // reserved
+    // 0x34: bootloader version word (inverted BCD MM.DD in low 16 bits, e.g. 12.27 -> 0x0000D8ED).
+    v[13] = Vector { reserved: crate::FW_BOOT_VER_WORD };
     v[15] = Vector { handler: systick_handler };
     v[16 + USB_LP_IRQ] = Vector { handler: usb_lp_handler };
     v

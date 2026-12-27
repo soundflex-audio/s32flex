@@ -23,6 +23,8 @@ use s32_core::regs::{
 };
 use soundflex_protocol::eth::Mac;
 
+include!(concat!(env!("OUT_DIR"), "/version.rs"));
+
 static mut APP: S32App = S32App::new_const();
 
 /// Watchdog reload (~2.0 s at nominal 40 kHz IRC with /64 prescaler -> 1250 * 1.6 ms).
@@ -34,7 +36,9 @@ pub extern "C" fn s32_main() -> ! {
     board::systick_init();
     #[cfg(feature = "usb-cdc")]
     usbcdc::init();
-    board::con_puts("\nS32 SoundGrid MCU\n");
+    board::con_puts("\nS32 SoundGrid MCU (");
+    board::con_puts(FW_BUILD_DATE);
+    board::con_puts(")\n");
     let mut last_mute_btn = board::mute_button_down();
     board::pwm_set(if last_mute_btn { 0 } else { 57 });
 
@@ -140,7 +144,9 @@ fn console_poll(app: &mut S32App, fpga: &mut RegFpga<spi::CompactSpi>, b: &mut b
             let bad_b = fpga.bus.read32(REG_CNT_BAD_B);
             let link = fpga.link_status();
 
-            board::con_puts("id=");
+            board::con_puts("ver=");
+            board::con_puts(FW_BUILD_DATE);
+            board::con_puts(" id=");
             board::con_hex(id, 8);
             board::con_puts(" ctrl=");
             board::con_hex(ctrl, 8);
