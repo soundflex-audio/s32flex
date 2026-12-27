@@ -336,7 +336,6 @@ pub fn uid_mac() -> Mac {
         // SAFETY: 96-bit factory UID words at `0x1FFF_F7E8..0x1FFF_F7F4` are read-only ROM.
         *w = unsafe { core::ptr::read_volatile((UID_BASE + (i as u32) * 4) as *const u32) };
     }
-    // Simple 32-bit mix across the three factory UID words.
     let mut h = words[0] ^ words[1].rotate_left(11) ^ words[2].rotate_left(23);
     h ^= h >> 16;
     h = h.wrapping_mul(0x7FEB_352D);

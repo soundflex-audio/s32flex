@@ -167,7 +167,7 @@ module top(
  wire [31:0] tx_ts_lo      = tx_ts_bin[31:0];
  wire [31:0] tx_ts_hi      = tx_ts_bin[63:32];
 
- // Legacy & tri-protocol control registers
+ // Control registers
  reg [7:0]  ctrl = 8'h50; // default: Port A TX/RX enabled, beacon off, codec reset held
  reg [47:0] mac = 0;
  reg [31:0] step = NCO_STEP_NOMINAL;
@@ -182,7 +182,7 @@ module top(
  reg        arm_b0_req = 0, arm_b1_req = 0;
  reg [15:0] exec_t0 = 0, exec_t1 = 0;
 
- // REG_TRI_CTRL (0x0040, reset 0 preserves legacy SoundGrid behavior)
+ // REG_TRI_CTRL (0x0040, reset 0 defaults to SoundGrid mode)
  reg [1:0]  primary_proto = 2'd0;
  reg        aes50_en = 0, aes67_tx_en = 0, switch_fwd_en = 0, clk_src_aes50 = 0;
  reg [1:0]  aes50_sys_mode = 2'd0;

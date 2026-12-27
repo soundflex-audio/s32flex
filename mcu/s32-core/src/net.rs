@@ -416,7 +416,6 @@ impl NetStack {
             }
         }
 
-        // Queue IGMPv2 Leave for groups that disappeared (retried on subsequent polls if Busy).
         if self.cur_ip != [0; 4] {
             for i in 0..self.igmp_group_count {
                 let old = self.igmp_groups[i];
@@ -426,7 +425,6 @@ impl NetStack {
             }
         }
 
-        // Preserve pending Report bits for still-pending groups and mark newly added groups.
         let mut new_pending = 0u16;
         for (new_idx, &grp) in next[..n].iter().enumerate() {
             self.remove_igmp_leave(grp);
@@ -455,7 +453,6 @@ impl NetStack {
         [169, 254, hi, lo]
     }
 
-    /// Periodic poll for DHCP/AutoIP, IGMPv2 reports, and SAP/SDP announcements.
     pub fn poll<F: FpgaPort>(
         &mut self,
         now_ms: u32,
@@ -467,7 +464,7 @@ impl NetStack {
     ) {
         let port = role.primary_eth();
 
-        // 1. DHCP / AutoIP state machine (`MAC_M` ONLY; never transmits with `MAC_S`).
+        // DHCP/AutoIP always uses MAC_M (never probe-only MAC_S).
         match self.dhcp {
             DhcpState::Static => {}
             DhcpState::Discovering { started_ms, retries } => {
@@ -635,7 +632,6 @@ impl NetStack {
             return;
         }
 
-        // 2. Periodic or on-demand IGMPv2 Membership Reports & pending Leaves (Busy-safe).
         if self.igmp_due
             || (self.igmp_report_pending == 0
                 && now_ms.wrapping_sub(self.last_igmp_ms) >= IGMP_REPORT_INTERVAL_MS)
@@ -648,7 +644,6 @@ impl NetStack {
         }
         self.flush_igmp(Some(now_ms), port, fpga, tx_buf);
 
-        // 3. SAP/SDP announcements for enabled AES67 TX streams (plus delete on disable).
         let disabled = self.sap_prev_mask & !tx_cfg.enable_mask;
         if disabled != 0 {
             for s in 0..4u8 {
@@ -789,7 +784,6 @@ impl NetStack {
 
         match proto {
             1 => {
-                // ICMP Echo Request -> Reply
                 if self.cur_ip != [0; 4] && dst_ip == self.cur_ip && l4_len >= 8 && frame[l4_off] == 8 {
                     let total = (14 + 20 + l4_len).min(MAX_FRAME);
                     tx_buf[..total].fill(0);
@@ -817,7 +811,6 @@ impl NetStack {
                 NetRxEvent::Handled
             }
             2 => {
-                // IGMPv2 Membership Query (parsed at actual IPv4 IHL offset) -> schedule reports
                 if l4_len >= 8 && frame[l4_off] == 0x11 {
                     let mut grp = [0u8; 4];
                     grp.copy_from_slice(&frame[l4_off + 4..l4_off + 8]);
@@ -858,7 +851,6 @@ impl NetStack {
                 }
             }
             6 => {
-                // TCP HTTP port 80 unicast to MAC_M and our bound IP
                 if self.cur_ip != [0; 4]
                     && dst_ip == self.cur_ip
                     && frame[0..6] == self.mac_m
@@ -977,7 +969,6 @@ impl NetStack {
                 DhcpState::Selecting { .. } | DhcpState::Renewing { .. } | DhcpState::Rebinding { .. },
                 6,
             ) => {
-                // Valid DHCPNAK -> immediately clear cur_ip and notify app before restarting Discover.
                 self.restart_discover(now_ms);
             }
             _ => {}

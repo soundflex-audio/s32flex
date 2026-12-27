@@ -547,7 +547,7 @@ module tb_integrated;
   end
  endtask
 
- // Monitor for P0-1 regression: record when gain_toggle is consumed on slot == 5
+ // Record when gain_toggle is consumed on slot == 5
  reg saw_gain_slot5 = 0;
  always @(posedge pll_out) begin
   if ((dut.audio.gs[1] != dut.audio.gs[2]) && (dut.audio.slot == 3'd5))
@@ -1060,10 +1060,10 @@ module tb_integrated;
   check(r[29] == 1'b0 && r2[30] == 1'b1, "Unlock latches pll_unlock_sticky=1");
   $display("PASS [15] AES50 Port B forward/reverse cutover and pll_aux_inv/sticky verified");
 
-  // ==================== R1 CODE-REVIEW REGRESSION TESTS ====================
+  // ==================== EDGE-CASE & ARBITRATION TESTS ====================
 
-  // TEST 16 (P0-1): Gain commit across all 16 arrival phases (explicitly hitting slot == 5)
-  begin : test_p0_1_gain_slot5
+  // TEST 16: Gain commit across all arrival phases (including slot == 5)
+  begin : test_gain_slot5
    integer ph;
    reg [23:0] exp_goal, exp_delta;
    saw_gain_slot5 = 1'b0;
@@ -1076,9 +1076,9 @@ module tb_integrated;
     spi_w32(REG_GAIN_COMMIT, (32'd3 << 24) | {8'd0, exp_delta});
     #2000;
     check(dut.audio.g_ram[32 + 3] == exp_goal && dut.audio.g_ram[64 + 3] == exp_delta,
-          "P0-1 direct gain commit wrote BOTH goal and delta across all slot phases");
+          "Direct gain commit wrote BOTH goal and delta across all slot phases");
    end
-   check(saw_gain_slot5 == 1'b1, "P0-1 direct gain commit sweep hit slot == 5 arrival phase");
+   check(saw_gain_slot5 == 1'b1, "Direct gain commit sweep hit slot == 5 arrival phase");
 
    saw_gain_slot5 = 1'b0;
    for (ph = 0; ph < 24; ph = ph + 1) begin
@@ -1090,13 +1090,13 @@ module tb_integrated;
     spi_w32(REG_GAIN_COMMIT, (32'd1 << 29) | (32'd4 << 24) | {8'd0, exp_delta});
     #2000;
     check(dut.audio.g_ram[96 + 4] == exp_goal && dut.audio.g_ram[128 + 4] == exp_delta && dut.audio.stg_dirty[4] == 1'b1,
-          "P0-1 staged gain commit wrote BOTH stg_goal, stg_delta, and stg_dirty across all slot phases");
+          "Staged gain commit wrote BOTH stg_goal, stg_delta, and stg_dirty across all slot phases");
    end
-   check(saw_gain_slot5 == 1'b1, "P0-1 staged gain commit sweep hit slot == 5 arrival phase");
+   check(saw_gain_slot5 == 1'b1, "Staged gain commit sweep hit slot == 5 arrival phase");
   end
-  $display("PASS [16] P0-1 gain commit 2-step state (slot == 5 direct & staged) verified");
+  $display("PASS [16] Gain commit 2-step state (slot == 5 direct & staged) verified");
 
-  // TEST 17 (P1-4): IGMP with IPv4 Router Alert (IHL=6) accepted to ctrl FIFO; invalid IHL/frag & AES67 IHL=6 rejected
+  // TEST 17: IGMP with IPv4 Router Alert (IHL=6) accepted to ctrl FIFO; invalid IHL/frag & AES67 IHL=6 rejected
   loop_ab = 0;
   for (i = 0; i < 8; i = i + 1) spi_w32(REG_RX_CTRL, 32'd1);
   spi_w32(REG_TRI_CTRL, (32'd1 << 8) | 32'd1); // ip_ctrl_rx_en=1, primary_proto=1 (AES67)
@@ -1116,23 +1116,20 @@ module tb_integrated;
   inject_good_frame(1'b0, 60);
   #3000;
   spi_r32(REG_RX_CTRL, r);
-  check(r[15:12] == 4'd1 && r[10:0] == 11'd60, "P1-4 IGMPv2 with Router Alert (IHL=6) entered ctrl RX FIFO");
+  check(r[15:12] == 4'd1 && r[10:0] == 11'd60, "IGMPv2 with Router Alert (IHL=6) entered ctrl RX FIFO");
   spi_read_ctrl_rx(42);
-  check(rx_frame[14] == 8'h46 && rx_frame[23] == 8'd2 && rx_frame[34] == 8'h94, "P1-4 IGMPv2 IHL=6 bytes intact");
+  check(rx_frame[14] == 8'h46 && rx_frame[23] == 8'd2 && rx_frame[34] == 8'h94, "IGMPv2 IHL=6 bytes intact");
   spi_w32(REG_RX_CTRL, 32'd1);
-  // Invalid IHL=4 (0x44) must be rejected
   inj_buf[14]=8'h44;
   inject_good_frame(1'b0, 60);
   #3000;
   spi_r32(REG_RX_CTRL, r);
-  check(r[15:12] == 4'd0, "P1-4 IGMP with invalid IHL=4 rejected");
-  // Fragmented IHL=6 (MF=1) must be rejected
+  check(r[15:12] == 4'd0, "IGMP with invalid IHL=4 rejected");
   inj_buf[14]=8'h46; inj_buf[20]=8'h20;
   inject_good_frame(1'b0, 60);
   #3000;
   spi_r32(REG_RX_CTRL, r);
-  check(r[15:12] == 4'd0, "P1-4 fragmented IGMP IHL=6 rejected");
-  // AES67 media RX with IHL=6 must remain strictly rejected (8'h45 only)
+  check(r[15:12] == 4'd0, "Fragmented IGMP IHL=6 rejected");
   spi_r32(REG_AES67_RX_PKTS, r2);
   inj_buf[14]=8'h46; inj_buf[20]=8'h40; inj_buf[23]=8'd17;
   inj_buf[30]=8'hef; inj_buf[31]=8'h45; inj_buf[32]=8'h00; inj_buf[33]=8'h01;
@@ -1141,10 +1138,10 @@ module tb_integrated;
   inject_good_frame(1'b0, 60);
   #3000;
   spi_r32(REG_AES67_RX_PKTS, r);
-  check(r == r2, "P1-4 AES67 media RX keeps strict IHL=5 (8'h45)");
-  $display("PASS [17] P1-4 IGMP Router Alert (IHL=6) accept & strict AES67 IHL=5 verified");
+  check(r == r2, "AES67 media RX keeps strict IHL=5 (8'h45)");
+  $display("PASS [17] IGMP Router Alert (IHL=6) accept & strict AES67 IHL=5 verified");
 
-  // TEST 18 (P1-1): Forward AES50 cutover racing with same-cycle Ethernet TX grant (while TX_EN is still 0)
+  // TEST 18: Forward AES50 cutover racing with same-cycle Ethernet TX grant (while TX_EN is still 0)
   loop_ab = 1;
   spi_w32(REG_TRI_CTRL, (32'd1 << 8)); // ip_ctrl_rx_en=1, aes50_en=0
   for (i = 0; i < 8; i = i + 1) spi_w32(REG_RX_CTRL, 32'd1);
@@ -1153,7 +1150,7 @@ module tb_integrated;
   tx_frame[6]=8'h02; tx_frame[7]=8'h67; tx_frame[8]=8'haa; tx_frame[9]=8'hbb; tx_frame[10]=8'hcc; tx_frame[11]=8'hdd;
   tx_frame[12]=8'h88; tx_frame[13]=8'hb5; tx_frame[20]=8'h5a;
   spi_write_ctrl_tx(60);
-  begin : test_p1_1_cutover_race
+  begin : test_cutover_race
    reg cutover_premature;
    cutover_premature = 1'b0;
    fork
@@ -1162,11 +1159,10 @@ module tb_integrated;
     end
     begin
      wait (dut.ctrl_grant_a === 1'b1);
-     // Request AES50 cutover on Port A on the exact grant cycle (before TX_EN rises!)
+     // Request AES50 cutover on Port A on the exact grant cycle (before TX_EN rises)
      @(posedge dut.clk);
      dut.aes50_en   <= 1'b1;
      dut.aes50_port <= 1'b0;
-     // Verify aes50_active never asserts while arb_a is non-IDLE
      while (dut.arb_a != 3'd0) begin
       @(posedge dut.clk);
       if (dut.aes50_active) cutover_premature = 1'b1;
@@ -1174,41 +1170,40 @@ module tb_integrated;
     end
    join
    #15000;
-   check(!cutover_premature, "P1-1 aes50_active stayed 0 while Ethernet TX arb_a != ARB_IDLE");
-   check(dut.aes50_active === 1'b1 && dut.aes50_port_active === 1'b0, "P1-1 AES50 cutover completed cleanly after drain");
+   check(!cutover_premature, "aes50_active stayed 0 while Ethernet TX arb_a != ARB_IDLE");
+   check(dut.aes50_active === 1'b1 && dut.aes50_port_active === 1'b0, "AES50 cutover completed cleanly after drain");
    spi_r32(REG_RX_CTRL, r);
-   check(r[15:12] == 4'd1 && r[11] == 1'b1 && r[10:0] == 11'd60, "P1-1 in-flight Ethernet frame arrived intact on Port B");
+   check(r[15:12] == 4'd1 && r[11] == 1'b1 && r[10:0] == 11'd60, "In-flight Ethernet frame arrived intact on Port B");
    spi_w32(REG_RX_CTRL, 32'd1);
   end
-  spi_w32(REG_TRI_CTRL, 32'd0); // reverse cutover back to Ethernet
+  spi_w32(REG_TRI_CTRL, 32'd0);
   #5000;
-  check(dut.aes50_active === 1'b0, "P1-1 reverse cutover returned to Ethernet");
-  $display("PASS [18] P1-1 forward AES50 cutover arb+idle48 drain race verified");
+  check(dut.aes50_active === 1'b0, "Reverse cutover returned to Ethernet");
+  $display("PASS [18] Forward AES50 cutover arb+idle48 drain race verified");
 
-  // TEST 19 (P1-9): AES67 TX in-flight snapshot of src_ip / rtp_pt / udp_dport across mid-frame writes
+  // TEST 19: AES67 TX in-flight snapshot of src_ip / rtp_pt / udp_dport across mid-frame writes
   loop_ab = 1;
   spi_w32(REG_AES67_SRC_IP, 32'hc0a8010a);
   spi_w32(REG_AES67_TX_CFG, (32'd5004 << 16) | (32'd98 << 8) | 32'h01);
   spi_w32(REG_TRI_CTRL, (32'd1 << 3) | 32'd1); // aes67_tx_en=1, primary_proto=1
   wait (dut.a67tx.st == 2'd1); // ST_PRE right after grant
   check(dut.a67tx.cur_src_ip == 32'hc0a8010a && dut.a67tx.cur_pt == 8'd98 && dut.a67tx.cur_udp_dport == 16'd5004,
-        "P1-9 AES67 TX latched initial src_ip/pt/dport at grant");
+        "AES67 TX latched initial src_ip/pt/dport at grant");
   // Mutate live registers mid-frame (1206 B frame ~96.5 us >> 26 us for 2 SPI writes)
   spi_w32(REG_AES67_SRC_IP, 32'h0a000001);
   spi_w32(REG_AES67_TX_CFG, (32'd5006 << 16) | (32'd99 << 8) | 32'h01);
   check(dut.a67tx.st == 2'd2 && dut.a67tx.cur_src_ip == 32'hc0a8010a &&
         dut.a67tx.cur_pt == 8'd98 && dut.a67tx.cur_udp_dport == 16'd5004,
-        "P1-9 mid-frame SPI writes did not tear in-flight AES67 header snapshot");
-  // Wait for next packet grant and verify it picks up the updated values
+        "Mid-frame SPI writes did not tear in-flight AES67 header snapshot");
   wait (dut.a67tx.st == 2'd0);
   wait (dut.a67tx.st == 2'd1);
   check(dut.a67tx.cur_src_ip == 32'h0a000001 && dut.a67tx.cur_pt == 8'd99 && dut.a67tx.cur_udp_dport == 16'd5006,
-        "P1-9 subsequent AES67 packet latched updated src_ip/pt/dport cleanly");
+        "Subsequent AES67 packet latched updated src_ip/pt/dport cleanly");
   spi_w32(REG_TRI_CTRL, 32'd0);
   #120000;
-  $display("PASS [19] P1-9 AES67 TX grant-cycle header snapshot verified");
+  $display("PASS [19] AES67 TX grant-cycle header snapshot verified");
 
-  // TEST 20 (P2-1): Switch storm bucket tokens==1 simultaneous dual-port arbitration
+  // TEST 20: Switch storm bucket tokens==1 simultaneous dual-port arbitration
   loop_ab = 0;
   spi_w32(REG_SMART_CLR, 32'h0000_0fff);
   spi_w32(REG_TRI_CTRL, (32'd1 << 4)); // switch_fwd_en=1
@@ -1228,8 +1223,7 @@ module tb_integrated;
   #2000;
   spi_r32(REG_SW_BCAST_DROP, r);
   check(dut.sw.tokens == 6'd0 && dut.sw.tok_rr == 1'b1 && r == r2 + 32'd1,
-        "P2-1 tokens==1 simultaneous burst granted only 1 direction and counted 1 drop (round 1)");
-  // Round 2: priority alternates
+        "tokens==1 simultaneous burst granted only 1 direction and counted 1 drop (round 1)");
   inj_buf[20] = 8'h91; inj_buf_b[20] = 8'h92;
   dut.sw.tokens  = 6'd1;
   dut.sw.ref_cnt = 17'd0;
@@ -1237,9 +1231,9 @@ module tb_integrated;
   #2000;
   spi_r32(REG_SW_BCAST_DROP, r);
   check(dut.sw.tokens == 6'd0 && dut.sw.tok_rr == 1'b0 && r == r2 + 32'd2,
-        "P2-1 tokens==1 simultaneous burst toggled priority and counted 2nd drop (round 2)");
+        "tokens==1 simultaneous burst toggled priority and counted 2nd drop (round 2)");
   spi_w32(REG_TRI_CTRL, 32'd0);
-  $display("PASS [20] P2-1 storm bucket single-token dual-port arbitration verified");
+  $display("PASS [20] Storm bucket single-token dual-port arbitration verified");
 
   // TEST 21: 32-bit ST_NOW wrap-around across 0xFFFF_FFFF -> 0x0000_0000 (ACT_ST, SG TX->RX, AES67 TX->RX)
   begin : test21_wrap
