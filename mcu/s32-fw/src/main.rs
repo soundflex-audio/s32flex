@@ -32,6 +32,16 @@ const IWDG_RELOAD: u16 = 1250;
 
 #[no_mangle]
 pub extern "C" fn s32_main() -> ! {
+    // SAFETY: single thread of execution, no ISR accesses APP.
+    let app = unsafe { &mut *addr_of_mut!(APP) };
+    let mut b = board::S32Board;
+    let (mut fpga, mac, last_mute_btn) = startup(app, &mut b);
+    run(app, &mut fpga, &mut b, mac, last_mute_btn)
+}
+
+// Release initialization scratch before polling the compact stream tables, even with LTO.
+#[inline(never)]
+fn startup(app: &mut S32App, b: &mut board::S32Board) -> (RegFpga<spi::CompactSpi>, Mac, bool) {
     board::init();
     board::systick_init();
     #[cfg(feature = "usb-cdc")]
@@ -39,7 +49,7 @@ pub extern "C" fn s32_main() -> ! {
     board::con_puts("\nS32 SoundGrid MCU (");
     board::con_puts(FW_BUILD_DATE);
     board::con_puts(")\n");
-    let mut last_mute_btn = board::mute_button_down();
+    let last_mute_btn = board::mute_button_down();
     board::pwm_set(if last_mute_btn { 0 } else { 57 });
 
     let mut fpga = RegFpga::new(spi::CompactSpi::new());
@@ -82,26 +92,33 @@ pub extern "C" fn s32_main() -> ! {
     fpga.scan_phys();
 
     let mac = board::uid_mac();
-    let mut b = board::S32Board;
-    // SAFETY: single thread of execution, no ISR accesses APP.
-    let app = unsafe { &mut *addr_of_mut!(APP) };
-    app.init(DsproS32::new(mac), mac, &mut fpga, &mut b);
+    app.init(DsproS32::new(mac), mac, &mut fpga, b);
     board::iwdg_start(IWDG_RELOAD);
+    (fpga, mac, last_mute_btn)
+}
 
+#[inline(never)]
+fn run(
+    app: &mut S32App,
+    fpga: &mut RegFpga<spi::CompactSpi>,
+    b: &mut board::S32Board,
+    mac: Mac,
+    mut last_mute_btn: bool,
+) -> ! {
     let mut last_led_ms = board::millis().wrapping_sub(30);
     loop {
-        app.poll(&mut fpga, &mut b);
+        app.poll(fpga, b);
         let now_ms = board::millis();
         if now_ms.wrapping_sub(last_led_ms) >= 30 {
             last_led_ms = now_ms;
-            board::leds(app.poll_status_leds(now_ms, &mut fpga));
+            board::leds(app.poll_status_leds(now_ms, fpga));
             let mute_btn = board::mute_button_down();
             if mute_btn != last_mute_btn {
                 last_mute_btn = mute_btn;
                 board::pwm_set(if mute_btn { 0 } else { 57 });
             }
         }
-        console_poll(app, &mut fpga, &mut b, mac);
+        console_poll(app, fpga, b, mac);
     }
 }
 
@@ -114,6 +131,7 @@ fn con_ip(ip: [u8; 4]) {
     }
 }
 
+#[inline(never)]
 fn console_poll(app: &mut S32App, fpga: &mut RegFpga<spi::CompactSpi>, b: &mut board::S32Board, mac: Mac) {
     match board::con_getc() {
         Some(b's') => {
@@ -236,12 +254,12 @@ fn console_poll(app: &mut S32App, fpga: &mut RegFpga<spi::CompactSpi>, b: &mut b
             board::con_dec(cdrp);
             if let Some(cfg) = app.node().active_config() {
                 board::con_puts("\ncfg tok=");
-                board::con_hex(cfg.token, 8);
+                board::con_hex(cfg.token(), 8);
                 board::con_puts(" tx=");
                 board::con_dec(cfg.tx_streams().len() as u32);
                 board::con_puts(" rx=");
                 board::con_dec(cfg.rx_streams().len() as u32);
-                for t in cfg.tx_streams().iter().take(4) {
+                for t in cfg.tx_streams().take(4) {
                     board::con_puts(" T[id=");
                     board::con_dec(u32::from(t.dst_stream_id));
                     board::con_puts(" fpp=");
@@ -250,7 +268,7 @@ fn console_poll(app: &mut S32App, fpga: &mut RegFpga<spi::CompactSpi>, b: &mut b
                     board::con_dec(t.channels().len() as u32);
                     board::con_puts("]");
                 }
-                for r in cfg.rx_streams().iter().take(4) {
+                for r in cfg.rx_streams().take(4) {
                     board::con_puts(" R[id=");
                     board::con_dec(u32::from(r.stream_id));
                     board::con_puts(" fpp=");
