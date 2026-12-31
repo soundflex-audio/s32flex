@@ -11,7 +11,7 @@
 use crate::regs::*;
 use core::sync::atomic::{AtomicU32, Ordering};
 use s32_core::app::{Board, MuteState};
-use s32_core::config::{FlashStorage, CONFIG_PAGE_A, CONFIG_PAGE_B, CONFIG_PAGE_SIZE};
+use s32_core::config::{config_page_base, FlashStorage, RECORD_AREA};
 use s32_core::preamp::IMAGE_BYTES;
 use soundflex_protocol::eth::Mac;
 
@@ -365,11 +365,11 @@ const FLASH_CR_LOCK: u32 = 1 << 7;
 const FLASH_ERASE_TIMEOUT: u32 = 12_000_000;
 const FLASH_PROG_TIMEOUT: u32 = 200_000;
 
-/// Erase one 2 KiB GD32F303 Flash config page from SRAM with IRQs masked.
+/// Erase the physical page holding one record, with IRQs masked.
 #[link_section = ".data"]
 #[inline(never)]
 pub fn flash_erase_page_sram(page_addr: u32) -> bool {
-    if page_addr != CONFIG_PAGE_A && page_addr != CONFIG_PAGE_B {
+    if !record_range(page_addr, RECORD_AREA) {
         return false;
     }
     let primask: u32;
@@ -421,11 +421,7 @@ pub fn flash_erase_page_sram(page_addr: u32) -> bool {
 #[inline(never)]
 pub fn flash_program_halfwords_sram(dst_addr: u32, ptr: *const u16, count: usize) -> bool {
     let byte_len = count.saturating_mul(2) as u32;
-    let end_addr = dst_addr.saturating_add(byte_len);
-    if (dst_addr & 1) != 0
-        || dst_addr < CONFIG_PAGE_A
-        || end_addr > CONFIG_PAGE_B + CONFIG_PAGE_SIZE as u32
-    {
+    if (dst_addr & 1) != 0 || !record_range(dst_addr, byte_len as usize) {
         return false;
     }
     let primask: u32;
@@ -486,12 +482,24 @@ pub fn flash_program_halfwords_sram(dst_addr: u32, ptr: *const u16, count: usize
     }
 }
 
+#[inline(always)]
+pub fn flash_kib() -> u16 {
+    r16(FLASH_SIZE_KIB)
+}
+
+#[inline(always)]
 fn page_base(page_idx: u8) -> Option<u32> {
-    match page_idx {
-        0 => Some(CONFIG_PAGE_A),
-        1 => Some(CONFIG_PAGE_B),
-        _ => None,
-    }
+    config_page_base(flash_kib(), page_idx)
+}
+
+// Recheck immediately before unlocking the controller. An absent or
+// unrecognized density never enables a read, erase or write of config Flash.
+#[inline(always)]
+fn record_range(addr: u32, bytes: usize) -> bool {
+    let kib = flash_kib();
+    let Some(a) = config_page_base(kib, 0) else { return false };
+    let Some(b) = config_page_base(kib, 1) else { return false };
+    bytes <= RECORD_AREA && (addr.wrapping_sub(a).min(addr.wrapping_sub(b)) as usize <= RECORD_AREA - bytes)
 }
 
 /// Compensate `TICKS_MS` for SysTick interrupts missed while IRQs were masked during SRAM Flash ops.
@@ -518,12 +526,12 @@ impl FlashStorage for S32Board {
         let Some(base) = page_base(page_idx) else {
             return false;
         };
-        if offset.saturating_add(out.len()) > CONFIG_PAGE_SIZE {
+        if offset.saturating_add(out.len()) > RECORD_AREA {
             return false;
         }
         let src = (base as usize + offset) as *const u8;
         for (i, b) in out.iter_mut().enumerate() {
-            // SAFETY: address is strictly within the mapped 4 KiB config Flash region.
+            // SAFETY: address is strictly within the selected configuration record.
             *b = unsafe { core::ptr::read_volatile(src.add(i)) };
         }
         true
@@ -540,7 +548,7 @@ impl FlashStorage for S32Board {
         let Some(base) = page_base(page_idx) else {
             return false;
         };
-        if (offset & 1) != 0 || offset.saturating_add(data.len().saturating_mul(2)) > CONFIG_PAGE_SIZE {
+        if (offset & 1) != 0 || offset.saturating_add(data.len().saturating_mul(2)) > RECORD_AREA {
             return false;
         }
         compensate_millis(|| flash_program_halfwords_sram(base + offset as u32, data.as_ptr(), data.len()))

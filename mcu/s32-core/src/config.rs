@@ -1,4 +1,4 @@
-//! Dual-page ping-pong persistent configuration storage (`0x0803_F000` / `0x0803_F800`).
+//! Dual-page ping-pong persistent configuration storage (layout selected by the board).
 //!
 //! Record layout (little-endian):
 //! `magic(4) | ver(2) | len(2) | seq(4) | payload(len) | crc32(4) | commit_word(4)`
@@ -8,6 +8,23 @@
 pub const CONFIG_PAGE_A: u32 = 0x0803_F000;
 pub const CONFIG_PAGE_B: u32 = 0x0803_F800;
 pub const CONFIG_PAGE_SIZE: usize = 2048;
+/// Keep existing GD32F303 configurations at their original addresses. For
+/// 128 KiB units the last two 4 KiB regions are independently erasable even
+/// with 1, 2 or 4 KiB pages. A record fits in the first 1 KiB of each region.
+#[inline(always)]
+pub const fn config_page_base(kib: u16, index: u8) -> Option<u32> {
+    match (kib, index) {
+        (128, 0) => Some(0x0801_E000),
+        (128, 1) => Some(0x0801_F000),
+        (256 | 384 | 512 | 768 | 1024, 0) => Some(CONFIG_PAGE_A),
+        (256 | 384 | 512 | 768 | 1024, 1) => Some(CONFIG_PAGE_B),
+        _ => None,
+    }
+}
+
+/// Only the prefix guaranteed to be erased by one physical erase may be used.
+pub const RECORD_AREA: usize = 1024;
+
 pub const CONFIG_MAGIC: u32 = 0x4332_3353; // "S32C"
 pub const CONFIG_VERSION: u16 = 1;
 pub const COMMIT_WORD: u32 = 0xA55A_5AA5;
@@ -436,6 +453,7 @@ pub struct ConfigStore {
 
 const RECORD_NO_COMMIT_BYTES: usize = HEADER_BYTES + PAYLOAD_BYTES + 4;
 const RECORD_TOTAL_BYTES: usize = RECORD_NO_COMMIT_BYTES + 4;
+const _: () = assert!(RECORD_TOTAL_BYTES <= RECORD_AREA);
 
 impl ConfigStore {
     pub const fn new() -> Self {

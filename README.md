@@ -49,11 +49,27 @@ MCU tests and bare-metal firmware:
 
 ```bash
 cd mcu
-cargo test -p s32-core
-cargo build -p s32-fw --target thumbv7m-none-eabi --release
+cargo test --locked -p s32-core
+python3 -B -m unittest discover -s tools
+cargo build --locked -p s32-fw --target thumbv7m-none-eabi --release
+llvm-objcopy -O binary target/thumbv7m-none-eabi/release/s32-fw s32.template
+python3 -B tools/compact.py s32.template s32-fw.bin
 ```
 
-## Flashing 
+The ELF and `s32.template` contain an expanded RAM initializer. **Only use
+`s32-fw.bin` as input to the flasher or image packer.** The compacting step
+checks the initialization records against the original bytes, including the
+Flash routines that must run from SRAM. The release budget is 112 KiB after
+padding, with 8 KiB each for the stock loader and settings on a 128 KiB MCU.
+
+The MCU build uses 20 KiB of RAM and the optional indexed SoundGrid tables.
+The console command `w` reports the chip's Flash density in KiB. The 128 KiB
+layout uses record bases 0x0801E000 and 0x0801F000. Supported larger parts
+keep the previous addresses 0x0803F000 and 0x0803F800. Unrecognized density
+disables configuration reads and writes. The smaller layout still needs
+hardware validation on the corresponding board revision.
+
+## Flashing
 
 Use [s32flasher](https://github.com/soundflex-audio/s32flasher) to flash it in your chromium/Edge browser. Both official Behringer/Midas firmware and s32flex firmware is needed.
 

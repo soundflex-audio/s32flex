@@ -101,4 +101,5 @@ pub const DWT_CTRL: u32 = 0xE000_1000;
 pub const DWT_CYCCNT: u32 = 0xE000_1004;
 
 /// 96-bit factory unique device identifier (RM0008 / GD32F30x).
+pub const FLASH_SIZE_KIB: u32 = 0x1FFF_F7E0;
 pub const UID_BASE: u32 = 0x1FFF_F7E8;

@@ -2749,3 +2749,27 @@ fn multi_rate_app_sg_switch_and_aes50_48k_lock() {
     assert_eq!(app.sample_rate_hz(), 48_000);
     assert_eq!(fpga.tri_ctrl & (TRI_RATE_DBL | TRI_RATE_44K1), 0);
 }
+
+#[test]
+fn config_layout_respects_capacity_and_keeps_existing_boards_compatible() {
+    use s32_core::config::{config_page_base, CONFIG_PAGE_A, CONFIG_PAGE_B, RECORD_AREA};
+    for kib in [0, 64, 127, 129, 255, 0xffff] {
+        assert_eq!(config_page_base(kib, 0), None);
+        assert_eq!(config_page_base(kib, 1), None);
+    }
+    for kib in [128, 256, 384, 512, 768, 1024] {
+        assert_eq!(config_page_base(kib, 2), None);
+        let a = config_page_base(kib, 0).unwrap();
+        let b = config_page_base(kib, 1).unwrap();
+        if kib == 128 {
+            assert_eq!((a, b), (0x0801_e000, 0x0801_f000));
+            for size in [1024, 2048, 4096] {
+                assert_eq!((a % size, b % size), (0, 0));
+                assert!(a + size <= b && b + size <= 0x0802_0000);
+            }
+        } else {
+            assert_eq!((a, b), (CONFIG_PAGE_A, CONFIG_PAGE_B));
+        }
+        assert!(b + RECORD_AREA as u32 <= 0x0800_0000 + u32::from(kib) * 1024);
+    }
+}
