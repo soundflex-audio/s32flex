@@ -7,5 +7,5 @@ license.workspace = true
 description = "Behringer S32 SoundGrid control-plane core (DSPro StageGrid 4000 v2)."
 
 [dependencies]
-soundflex-protocol = { git = "https://github.com/soundflex-audio/soundflex.git", branch = "main" }
+soundflex-protocol = { git = "https://github.com/soundflex-audio/soundflex.git", branch = "main", features = ["compact"] }
 soundflex-devices = { git = "https://github.com/soundflex-audio/soundflex.git", branch = "main" }

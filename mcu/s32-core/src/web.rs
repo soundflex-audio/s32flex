@@ -454,101 +454,130 @@ impl WebServer {
             return;
         }
 
-        let mut req_copy = [0u8; REQ_BUF_LEN];
-        req_copy[..req_len].copy_from_slice(&self.req_buf[..req_len]);
+        enum HttpAction {
+            Index,
+            State,
+            Config(Result<DeviceConfig, ()>),
+            Preamp(Result<(u8, Option<i8>, Option<bool>), (&'static str, &'static [u8])>),
+            Reboot,
+            NotFound,
+        }
+
+        let action = {
+            let req = &self.req_buf[..req_len];
+            let req_line_end = find_bytes(&req[..hdr_end], b"\r\n").unwrap_or(hdr_end);
+            let req_line = &req[..req_line_end];
+            let body = &req[body_off..body_end];
+            if req_line.starts_with(b"GET / ") || req_line.starts_with(b"GET /index.html ") {
+                HttpAction::Index
+            } else if req_line.starts_with(b"GET /api/state ") {
+                HttpAction::State
+            } else if req_line.starts_with(b"POST /api/config ") {
+                HttpAction::Config(parse_config_patch(body, cb.snapshot().cfg))
+            } else if req_line.starts_with(b"POST /api/preamp ") {
+                if cb.snapshot().cfg.primary_proto != PrimaryProto::Aes67 {
+                    HttpAction::Preamp(Err(("409 Conflict", b"{\"error\":\"readonly_primary\"}")))
+                } else if let Some(ch) =
+                    json_get_u32(body, b"ch").and_then(|v| (v < 32).then_some(v as u8))
+                {
+                    let gain = match json_get_i32(body, b"gain") {
+                        Some(g) if g >= i32::from(GAIN_MIN_DB) && g <= i32::from(GAIN_MAX_DB) => {
+                            Ok(Some(g as i8))
+                        }
+                        Some(_) => Err(("400 Bad Request", b"{\"error\":\"bad_gain\"}" as &[u8])),
+                        None => Ok(None),
+                    };
+                    match gain {
+                        Err(e) => HttpAction::Preamp(Err(e)),
+                        Ok(g) => {
+                            let phantom = json_get_bool(body, b"phantom");
+                            if g.is_none() && phantom.is_none() {
+                                HttpAction::Preamp(Err(("400 Bad Request", b"{\"error\":\"empty\"}")))
+                            } else {
+                                HttpAction::Preamp(Ok((ch, g, phantom)))
+                            }
+                        }
+                    }
+                } else {
+                    HttpAction::Preamp(Err(("400 Bad Request", b"{\"error\":\"bad_ch\"}")))
+                }
+            } else if req_line.starts_with(b"POST /api/reboot ") {
+                HttpAction::Reboot
+            } else {
+                HttpAction::NotFound
+            }
+        };
+
         self.req_owner = None;
         self.req_len = 0;
 
-        let req_line_end = find_bytes(&req_copy[..hdr_end], b"\r\n").unwrap_or(hdr_end);
-        let req_line = &req_copy[..req_line_end];
-        let body = &req_copy[body_off..body_end];
-
-        if req_line.starts_with(b"GET / ") || req_line.starts_with(b"GET /index.html ") {
-            let hlen = build_http_header(
-                &mut self.slots[idx].hdr_buf,
-                "200 OK",
-                "text/html; charset=utf-8",
-                Some("gzip"),
-                INDEX_HTML_GZ.len(),
-            );
-            self.slots[idx].hdr_len = hlen as u16;
-            self.slots[idx].body_src = BodySource::IndexGz;
-            self.slots[idx].body_len = INDEX_HTML_GZ.len() as u32;
-            self.begin_sending(idx, now_ms, our_mac, our_ip, role, fpga, tx_buf);
-        } else if req_line.starts_with(b"GET /api/state ") {
-            if self.state_owner.is_some() && self.state_owner != Some(idx as u8) {
-                self.start_static_resp(idx, "503 Service Unavailable", "application/json", b"{\"error\":\"busy\"}", now_ms, our_mac, our_ip, role, fpga, tx_buf);
-                return;
+        match action {
+            HttpAction::Index => {
+                let hlen = build_http_header(
+                    &mut self.slots[idx].hdr_buf,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    Some("gzip"),
+                    INDEX_HTML_GZ.len(),
+                );
+                self.slots[idx].hdr_len = hlen as u16;
+                self.slots[idx].body_src = BodySource::IndexGz;
+                self.slots[idx].body_len = INDEX_HTML_GZ.len() as u32;
+                self.begin_sending(idx, now_ms, our_mac, our_ip, role, fpga, tx_buf);
             }
-            let snap = cb.snapshot();
-            let n = render_state_json(&snap, &mut self.state_buf);
-            self.state_len = n as u16;
-            self.state_owner = Some(idx as u8);
-            let hlen = build_http_header(
-                &mut self.slots[idx].hdr_buf,
-                "200 OK",
-                "application/json",
-                None,
-                n,
-            );
-            self.slots[idx].hdr_len = hlen as u16;
-            self.slots[idx].body_src = BodySource::StateBuf;
-            self.slots[idx].body_len = n as u32;
-            self.begin_sending(idx, now_ms, our_mac, our_ip, role, fpga, tx_buf);
-        } else if req_line.starts_with(b"POST /api/config ") {
-            let snap = cb.snapshot();
-            match parse_config_patch(body, snap.cfg) {
-                Ok(new_cfg) => {
-                    let res = cb.apply_config(new_cfg);
-                    let mut w = JsonBuf::new(&mut self.slots[idx].small_buf);
-                    w.str("{\"applied\":");
-                    w.bool(res.applied);
-                    w.str(",\"saved\":");
-                    w.bool(res.saved);
-                    w.str(",\"deferred\":");
-                    w.bool(res.deferred);
-                    w.str(",\"save_ok\":");
-                    w.bool(res.save_ok);
-                    w.str("}");
-                    let n = w.pos;
-                    self.start_small_resp(idx, "200 OK", n, now_ms, our_mac, our_ip, role, fpga, tx_buf);
-                }
-                Err(_) => {
-                    self.start_static_resp(idx, "400 Bad Request", "application/json", b"{\"error\":\"invalid_config\"}", now_ms, our_mac, our_ip, role, fpga, tx_buf);
-                }
-            }
-        } else if req_line.starts_with(b"POST /api/preamp ") {
-            let snap = cb.snapshot();
-            if snap.cfg.primary_proto != PrimaryProto::Aes67 {
-                self.start_static_resp(idx, "409 Conflict", "application/json", b"{\"error\":\"readonly_primary\"}", now_ms, our_mac, our_ip, role, fpga, tx_buf);
-                return;
-            }
-            let Some(ch) = json_get_u32(body, b"ch").and_then(|v| (v < 32).then_some(v as u8)) else {
-                self.start_static_resp(idx, "400 Bad Request", "application/json", b"{\"error\":\"bad_ch\"}", now_ms, our_mac, our_ip, role, fpga, tx_buf);
-                return;
-            };
-            let gain = match json_get_i32(body, b"gain") {
-                Some(g) if g >= i32::from(GAIN_MIN_DB) && g <= i32::from(GAIN_MAX_DB) => Some(g as i8),
-                Some(_) => {
-                    self.start_static_resp(idx, "400 Bad Request", "application/json", b"{\"error\":\"bad_gain\"}", now_ms, our_mac, our_ip, role, fpga, tx_buf);
+            HttpAction::State => {
+                if self.state_owner.is_some() && self.state_owner != Some(idx as u8) {
+                    self.start_static_resp(idx, "503 Service Unavailable", "application/json", b"{\"error\":\"busy\"}", now_ms, our_mac, our_ip, role, fpga, tx_buf);
                     return;
                 }
-                None => None,
-            };
-            let phantom = json_get_bool(body, b"phantom");
-            if gain.is_none() && phantom.is_none() {
-                self.start_static_resp(idx, "400 Bad Request", "application/json", b"{\"error\":\"empty\"}", now_ms, our_mac, our_ip, role, fpga, tx_buf);
-                return;
+                let snap = cb.snapshot();
+                let n = render_state_json(&snap, &mut self.state_buf);
+                self.state_len = n as u16;
+                self.state_owner = Some(idx as u8);
+                let hlen = build_http_header(
+                    &mut self.slots[idx].hdr_buf,
+                    "200 OK",
+                    "application/json",
+                    None,
+                    n,
+                );
+                self.slots[idx].hdr_len = hlen as u16;
+                self.slots[idx].body_src = BodySource::StateBuf;
+                self.slots[idx].body_len = n as u32;
+                self.begin_sending(idx, now_ms, our_mac, our_ip, role, fpga, tx_buf);
             }
-            match cb.set_preamp(ch, gain, phantom) {
+            HttpAction::Config(Ok(new_cfg)) => {
+                let res = cb.apply_config(new_cfg);
+                let mut w = JsonBuf::new(&mut self.slots[idx].small_buf);
+                w.str("{\"applied\":");
+                w.bool(res.applied);
+                w.str(",\"saved\":");
+                w.bool(res.saved);
+                w.str(",\"deferred\":");
+                w.bool(res.deferred);
+                w.str(",\"save_ok\":");
+                w.bool(res.save_ok);
+                w.str("}");
+                let n = w.pos;
+                self.start_small_resp(idx, "200 OK", n, now_ms, our_mac, our_ip, role, fpga, tx_buf);
+            }
+            HttpAction::Config(Err(())) => {
+                self.start_static_resp(idx, "400 Bad Request", "application/json", b"{\"error\":\"invalid_config\"}", now_ms, our_mac, our_ip, role, fpga, tx_buf);
+            }
+            HttpAction::Preamp(Ok((ch, gain, phantom))) => match cb.set_preamp(ch, gain, phantom) {
                 Ok(()) => self.start_static_resp(idx, "200 OK", "application/json", b"{\"ok\":true}", now_ms, our_mac, our_ip, role, fpga, tx_buf),
                 Err(()) => self.start_static_resp(idx, "409 Conflict", "application/json", b"{\"error\":\"readonly_primary\"}", now_ms, our_mac, our_ip, role, fpga, tx_buf),
+            },
+            HttpAction::Preamp(Err((status, err_body))) => {
+                self.start_static_resp(idx, status, "application/json", err_body, now_ms, our_mac, our_ip, role, fpga, tx_buf);
             }
-        } else if req_line.starts_with(b"POST /api/reboot ") {
-            cb.schedule_reboot();
-            self.start_static_resp(idx, "200 OK", "application/json", b"{\"rebooting\":true}", now_ms, our_mac, our_ip, role, fpga, tx_buf);
-        } else {
-            self.start_static_resp(idx, "404 Not Found", "application/json", b"{\"error\":\"not_found\"}", now_ms, our_mac, our_ip, role, fpga, tx_buf);
+            HttpAction::Reboot => {
+                cb.schedule_reboot();
+                self.start_static_resp(idx, "200 OK", "application/json", b"{\"rebooting\":true}", now_ms, our_mac, our_ip, role, fpga, tx_buf);
+            }
+            HttpAction::NotFound => {
+                self.start_static_resp(idx, "404 Not Found", "application/json", b"{\"error\":\"not_found\"}", now_ms, our_mac, our_ip, role, fpga, tx_buf);
+            }
         }
     }
 

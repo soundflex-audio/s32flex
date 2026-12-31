@@ -755,3 +755,40 @@ fn multi_io_clock_hw_anchor_tx_gate_and_bcorr() {
     let rbody = decode_sync_03_body(&eth.payload[HEADER_LEN..]).unwrap();
     assert_eq!(rbody.t2, 0x4455_9900);
 }
+
+#[test]
+fn routed_entries_do_not_consume_fpga_slots_or_block_new_tokens() {
+    let mut app = S32App::new_const();
+    let mut fpga = MockFpga::new();
+    let mut board = MockBoard::new();
+    app.init(DsproS32::new(OUR_MAC), OUR_MAC, &mut fpga, &mut board);
+
+    for count in [12u16, 13, 32, 33] {
+        let token = 1000 + u32::from(count);
+        let mut body = build_set_config_body(token);
+        // Retain one physical stream. Duplicate the final one-channel routed entry.
+        let routed = body.split_off(body.len() - 20);
+        body[42..44].copy_from_slice(&count.to_le_bytes());
+        for id in 1..count {
+            let mut entry = routed.clone();
+            entry[6..8].copy_from_slice(&(100 + id).to_le_bytes());
+            entry[18..20].copy_from_slice(&id.to_le_bytes());
+            body.extend_from_slice(&entry);
+        }
+        let header = ctrl_hdr(SVC_STREAM, SVC_VER_STREAM, OP_STREAM_SET_CONFIG, token);
+        fpga.push_rx(Port::A, make_frame(CTRL_MAC, OUR_MAC, header, &body));
+        app.poll(&mut fpga, &mut board);
+
+        let cfg = app.node().active_config().unwrap();
+        let accepted = count.min(32);
+        assert_eq!(cfg.token(), 1000 + u32::from(accepted));
+        assert_eq!(cfg.rx_streams().len(), usize::from(accepted));
+        assert_eq!(cfg.hw_listed_rx_count(), 1);
+        assert_eq!(fpga.shadow_token, cfg.token());
+        assert_eq!(fpga.rx_streams.iter().filter(|s| s.enable).count(), 1);
+        if count <= 32 {
+            let reply = find_reply(&fpga, token);
+            assert_eq!(&reply[8..12], &token.to_le_bytes());
+        }
+    }
+}

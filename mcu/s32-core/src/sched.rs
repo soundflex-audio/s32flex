@@ -166,8 +166,17 @@ pub fn plan_with_ctx(
     ctx: SchedCtx,
     prev_pins: Option<&[SlotPin; HW_TX_STREAMS]>,
 ) -> Plan {
+    plan_iter(streams.iter(), sample_rate, ctx, prev_pins)
+}
+
+// The compact node yields entries on demand. Rewind without a stack copy of the table.
+pub(crate) fn plan_iter<T: core::borrow::Borrow<TxStreamCfg>>(
+    streams: impl ExactSizeIterator<Item = T> + Clone,
+    sample_rate: u32,
+    ctx: SchedCtx,
+    prev_pins: Option<&[SlotPin; HW_TX_STREAMS]>,
+) -> Plan {
     let n = streams.len().min(MAX_TX_STREAMS);
-    let streams = &streams[..n];
 
     let capacity = [ctx.port_capacity(Port::A), ctx.port_capacity(Port::B)];
     let mut out = Plan::EMPTY;
@@ -179,7 +188,8 @@ pub fn plan_with_ctx(
     // if their assigned port is still TX-enabled and within the updated budget.
     if let Some(prev) = prev_pins {
         for pass_clock_only in [true, false] {
-            for (i, s) in streams.iter().enumerate() {
+            for (i, entry) in streams.clone().take(n).enumerate() {
+                let s = entry.borrow();
                 if placed[i] || (s.channel_count == 0) != pass_clock_only {
                     continue;
                 }
@@ -214,7 +224,8 @@ pub fn plan_with_ctx(
 
     // Pass 1: pack remaining streams (clock-only first, then configuration order).
     for pass_clock_only in [true, false] {
-        for (i, s) in streams.iter().enumerate() {
+        for (i, entry) in streams.clone().take(n).enumerate() {
+            let s = entry.borrow();
             if placed[i] || (s.channel_count == 0) != pass_clock_only {
                 continue;
             }

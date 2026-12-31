@@ -31,7 +31,7 @@ use soundflex_protocol::header::{
     CommonHeader, HEADER_LEN, OP_CLOCK_PROPERTY, OP_SYNC_03, OP_SYNC_BEACON, OP_SYNC_UNICAST,
     SVC_CLOCK, SVC_SYNC,
 };
-use soundflex_protocol::node::{NodeCore, NodeEvent, TxFrame};
+use soundflex_protocol::node::{CompactNodeCore, NodeEvent, TxFrame};
 use soundflex_protocol::tunnel::{IoControlBackend, IoControlCommand};
 
 pub const PREAMP_CHANNELS: usize = 32;
@@ -271,7 +271,7 @@ fn beacon_sample_time_and_rate(payload: &[u8]) -> Option<(u32, u32)> {
 
 pub struct S32App {
     tri_capable: bool,
-    node: NodeCore,
+    node: CompactNodeCore,
     dev: Option<DsproS32>,
     pub backend: S32Backend,
     clock: TickClock,
@@ -334,7 +334,7 @@ impl S32App {
     pub const fn new_const() -> Self {
         Self {
             tri_capable: false,
-            node: NodeCore::new_unconfigured(),
+            node: CompactNodeCore::new_unconfigured(),
             dev: None,
             backend: S32Backend::new(),
             clock: TickClock::new(),
@@ -407,7 +407,7 @@ impl S32App {
     pub const fn tri_capable(&self) -> bool {
         self.tri_capable
     }
-    pub fn node(&self) -> &NodeCore {
+    pub fn node(&self) -> &CompactNodeCore {
         &self.node
     }
     pub fn port_mode(&self) -> PortMode {
@@ -959,10 +959,6 @@ impl S32App {
                             } => {
                                 let our_mac = self.mac.0;
                                 let our_ip = self.net.ip();
-                                let mut tcp_copy = [0u8; MAX_FRAME];
-                                let copy_n = tcp_len.min(MAX_FRAME);
-                                tcp_copy[..copy_n]
-                                    .copy_from_slice(&self.rx_buf[tcp_off..tcp_off + copy_n]);
                                 self.dispatch_http_tcp(
                                     now_ms,
                                     now_tick,
@@ -971,7 +967,8 @@ impl S32App {
                                     src_mac,
                                     src_ip,
                                     rx_port,
-                                    &tcp_copy[..copy_n],
+                                    tcp_off,
+                                    tcp_len,
                                     role,
                                     fpga,
                                     board,
@@ -1335,7 +1332,8 @@ impl S32App {
         src_mac: [u8; 6],
         src_ip: [u8; 4],
         rx_port: Port,
-        tcp: &[u8],
+        tcp_off: usize,
+        tcp_len: usize,
         role: EffectivePortRole,
         fpga: &mut F,
         board: &mut B,
@@ -1438,7 +1436,7 @@ impl S32App {
             src_mac,
             src_ip,
             rx_port,
-            tcp,
+            &self.rx_buf[tcp_off..tcp_off + tcp_len],
             role,
             fpga,
             &mut self.tx_buf,
@@ -1582,7 +1580,7 @@ impl S32App {
 
             let sg_running_already = self.node.running_token() != 0
                 || (self.tri_capable
-                    && self.node.active_config().is_some_and(|c| c.token != 0 && fpga.read_active_token() == c.token))
+                    && self.node.active_config().is_some_and(|c| c.token() != 0 && fpga.read_active_token() == c.token()))
                 || (!self.tri_capable && self.programmed_activation.is_some());
             let allow_sg_rx = !self.tri_capable
                 || self.config_store.applied().primary_proto == PrimaryProto::SoundGrid;
@@ -1595,16 +1593,16 @@ impl S32App {
             match self.node.active_config() {
                 Some(cfg) => {
                     let prev_pins = self.plan.pins;
-                    let sched_rate = if cfg.sample_rate != 0 {
-                        cfg.sample_rate
+                    let sched_rate = if cfg.sample_rate() != 0 {
+                        cfg.sample_rate()
                     } else {
                         self.sample_rate_hz
                     };
                     self.plan =
-                        sched::plan_with_ctx(cfg.tx_streams(), sched_rate, ctx, Some(&prev_pins));
+                        sched::plan_iter(cfg.tx_streams(), sched_rate, ctx, Some(&prev_pins));
                     let mut used = [false; HW_TX_STREAMS];
                     if allow_sg_tx {
-                        for (i, s) in cfg.tx_streams().iter().enumerate() {
+                        for (i, s) in cfg.tx_streams().enumerate() {
                             if let Assign::Port { port, slot } = self.plan.assign[i] {
                                 let mut e = HwTxStream::DISABLED;
                                 e.enable = true;
@@ -1629,7 +1627,7 @@ impl S32App {
                     }
                     let mut rx_slot = 0;
                     if allow_sg_rx {
-                        for r in cfg.rx_streams().iter().filter(|r| r.latency_samples != ROUTED_RX_FLAGS) {
+                        for r in cfg.rx_streams().filter(|r| r.latency_samples != ROUTED_RX_FLAGS) {
                             if rx_slot >= HW_RX_STREAMS {
                                 break;
                             }
@@ -1652,15 +1650,15 @@ impl S32App {
                     for slot in rx_slot..HW_RX_STREAMS {
                         fpga.write_rx_stream(slot, &HwRxStream::DISABLED);
                     }
-                    fpga.set_shadow_token(cfg.token);
+                    fpga.set_shadow_token(cfg.token());
                     if self.tri_capable {
                         fpga.write_aes67_tx_shadow(eff_a67_en, eff_a67_pm);
                     }
                     self.stats.rejected_streams = self.plan.rejected() as u32;
-                    if self.programmed_token == cfg.token && (sg_running_already || !was_streams_dirty) {
+                    if self.programmed_token == cfg.token() && (sg_running_already || !was_streams_dirty) {
                         fpga.arm_stream_swap_ex(None, self.tri_capable);
                     } else {
-                        self.programmed_token = cfg.token;
+                        self.programmed_token = cfg.token();
                         if !self.tri_capable {
                             self.programmed_activation = None;
                         }

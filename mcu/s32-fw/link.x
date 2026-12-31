@@ -4,8 +4,9 @@
  *
  * FLASH: 0x08002000 .. 0x0803EFFF (bootloader blocks 4..0x7D, 244 KB).
  * CFG:   0x0803F000 .. 0x0803FFFF (dual 2 KB config pages, 4 KB reserved).
- * RAM:   0x20000000 .. 0x2000BFFF (48 KB). .data/.bss from the bottom, the
- *        main stack from the top; Reset_Handler paints the gap with 0xA5A5A5A5.
+ * RAM:   0x20000000 .. 0x20004FFF (20 KB minimum across medium/high-density S32/DL32 parts).
+ *        .data/.bss from the bottom, the main stack from the top; Reset_Handler paints the gap
+ *        with 0xA5A5A5A5.
  *
  * The vector table is 16 + 68 words. Words 7..10 (0x1C..0x28) are the
  * Cortex-M reserved slots that tools/s32_image.py fills with the image header
@@ -14,7 +15,7 @@
 MEMORY
 {
     FLASH (rx)  : ORIGIN = 0x08002000, LENGTH = 244K
-    RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 48K
+    RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 20K
 }
 
 ENTRY(Reset_Handler)
