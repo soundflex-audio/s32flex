@@ -2,7 +2,7 @@
 //!
 //! RAM discipline:
 //! - `index.html.gz` is streamed directly from `.rodata` (0 B RAM).
-//! - Single shared 1,024 B `/api/state` JSON snapshot held by at most 1 TCP slot (`503 Busy` on 2nd).
+//! - One immutable `/api/state` snapshot held by at most 1 TCP slot (`503 Busy` on 2nd).
 //! - Single 512 B HTTP request reassembly buffer.
 //! - 2 TCP slots (`Connection: close`, single-flight MSS 1,024 B).
 
@@ -142,8 +142,7 @@ impl TcpSlot {
 
 pub struct WebServer {
     slots: [TcpSlot; TCP_SLOTS],
-    state_buf: [u8; STATE_BUF_LEN],
-    state_len: u16,
+    state_snapshot: Option<WebSnapshot>,
     state_owner: Option<u8>,
     req_buf: [u8; REQ_BUF_LEN],
     req_len: u16,
@@ -155,8 +154,7 @@ impl WebServer {
     pub const fn new() -> Self {
         Self {
             slots: [TcpSlot::EMPTY; TCP_SLOTS],
-            state_buf: [0; STATE_BUF_LEN],
-            state_len: 0,
+            state_snapshot: None,
             state_owner: None,
             req_buf: [0; REQ_BUF_LEN],
             req_len: 0,
@@ -170,7 +168,7 @@ impl WebServer {
         self.state_owner = None;
         self.req_owner = None;
         self.req_len = 0;
-        self.state_len = 0;
+        self.state_snapshot = None;
     }
 
     fn close_slot(&mut self, idx: usize) {
@@ -178,6 +176,7 @@ impl WebServer {
         self.slots[idx].ack_pending = false;
         if self.state_owner == Some(idx as u8) {
             self.state_owner = None;
+            self.state_snapshot = None;
         }
         if self.req_owner == Some(idx as u8) {
             self.req_owner = None;
@@ -530,20 +529,9 @@ impl WebServer {
                     self.start_static_resp(idx, "503 Service Unavailable", "application/json", b"{\"error\":\"busy\"}", now_ms, our_mac, our_ip, role, fpga, tx_buf);
                     return;
                 }
-                let snap = cb.snapshot();
-                let n = render_state_json(&snap, &mut self.state_buf);
-                self.state_len = n as u16;
+                self.state_snapshot = Some(cb.snapshot());
                 self.state_owner = Some(idx as u8);
-                let hlen = build_http_header(
-                    &mut self.slots[idx].hdr_buf,
-                    "200 OK",
-                    "application/json",
-                    None,
-                    n,
-                );
-                self.slots[idx].hdr_len = hlen as u16;
                 self.slots[idx].body_src = BodySource::StateBuf;
-                self.slots[idx].body_len = n as u32;
                 self.begin_sending(idx, now_ms, our_mac, our_ip, role, fpga, tx_buf);
             }
             HttpAction::Config(Ok(new_cfg)) => {
@@ -653,6 +641,17 @@ impl WebServer {
         fpga: &mut F,
         tx_buf: &mut [u8; MAX_FRAME],
     ) -> TxSubmit {
+        // Keep exactly the same response through retransmits. Render once per
+        // send in the tail of the TX buffer, beyond even the longest HTTP header.
+        const STATE_START: usize = MAX_FRAME - STATE_BUF_LEN;
+        const _: () = assert!(STATE_START >= 54 + 160);
+        if self.slots[idx].body_src == BodySource::StateBuf {
+            let Some(snap) = self.state_snapshot.as_ref() else { return TxSubmit::Aborted };
+            let len = render_state_json(snap, (&mut tx_buf[STATE_START..]).try_into().unwrap());
+            let s = &mut self.slots[idx];
+            s.body_len = len as u32;
+            s.hdr_len = build_http_header(&mut s.hdr_buf, "200 OK", "application/json", None, len) as u16;
+        }
         let s = &self.slots[idx];
         let total = s.total_resp_len();
         let off = s.sent_off;
@@ -677,7 +676,12 @@ impl WebServer {
                 let src_slice: &[u8] = match s.body_src {
                     BodySource::None => &[],
                     BodySource::IndexGz => INDEX_HTML_GZ,
-                    BodySource::StateBuf => &self.state_buf[..usize::from(self.state_len)],
+                    BodySource::StateBuf => {
+                        let n = (s.body_len as usize - bpos).min(dst.len());
+                        tx_buf.copy_within(STATE_START + bpos..STATE_START + bpos + n, data_off + written);
+                        written += n;
+                        continue;
+                    }
                     BodySource::Static(b) => b,
                     BodySource::SmallBuf => &s.small_buf[..usize::from(s.small_len)],
                 };

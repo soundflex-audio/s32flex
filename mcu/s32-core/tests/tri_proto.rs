@@ -1263,6 +1263,14 @@ fn net_arp_icmp_autoip_and_web_endpoints() {
 
     let r1 = send_http(&mut web, &mut cb, &mut fpga, &mut tx_buf, 50001, b"GET /api/state HTTP/1.1\r\n\r\n", false);
     assert!(r1.starts_with(b"HTTP/1.1 200 OK"));
+    assert!(r1.ends_with(&jbuf[..jlen]));
+    let prev = cb.snap;
+    cb.snap.gains.fill(42);
+    tx_buf.fill(0xAD);
+    fpga.tx_sent.clear();
+    web.poll(430, MAC_M.0, [192, 168, 1, 32], role, &mut fpga, &mut tx_buf);
+    assert_eq!(&fpga.tx_sent.last().unwrap().2[54..], r1.as_slice());
+    cb.snap = prev;
     let r2 = send_http(&mut web, &mut cb, &mut fpga, &mut tx_buf, 50002, b"GET /api/state HTTP/1.1\r\n\r\n", true);
     assert!(r2.starts_with(b"HTTP/1.1 503 Service Unavailable"));
     web.reset();

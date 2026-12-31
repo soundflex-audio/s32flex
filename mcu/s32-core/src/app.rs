@@ -294,7 +294,9 @@ pub struct S32App {
     pub cal_half_db: i8,
     steps: [u8; PREAMP_CHANNELS],
     q420_applied: [u32; PREAMP_CHANNELS],
-    pending_gain: [Option<(u64, u32, u32)>; PREAMP_CHANNELS],
+    // One validity bit per preamp. Payloads with a cleared bit are never read.
+    pending_gain: [(u64, u32, u32); PREAMP_CHANNELS],
+    pending_mask: u32,
     last_analog_ms: [u32; 2],
     images: [[u8; preamp::IMAGE_BYTES]; 2],
     images_valid: bool,
@@ -357,7 +359,9 @@ impl S32App {
             cal_half_db: 0,
             steps: [0; PREAMP_CHANNELS],
             q420_applied: [UNITY_Q420; PREAMP_CHANNELS],
-            pending_gain: [None; PREAMP_CHANNELS],
+            // One validity bit per preamp. Payloads with a cleared bit are never read.
+    pending_gain: [(0, 0, 0); PREAMP_CHANNELS],
+            pending_mask: 0,
             last_analog_ms: [0; 2],
             images: [[0; preamp::IMAGE_BYTES]; 2],
             images_valid: false,
@@ -532,7 +536,7 @@ impl S32App {
         board.set_sample_rate(48_000);
         board.set_mute(self.mute);
         self.unmute_since = None;
-        self.pending_gain = [None; PREAMP_CHANNELS];
+        self.pending_mask = 0;
         self.last_analog_ms = [0; 2];
         self.reboot_at_ms = None;
 
@@ -1366,7 +1370,7 @@ impl S32App {
             aes67_counts: a67_counts,
         };
 
-        let mut pend_gain = self.pending_gain.iter().any(|p| p.is_some());
+        let mut pend_gain = self.pending_mask != 0;
         if self.tri_capable {
             let (_, pb0, pb1) = fpga.read_gain_exec();
             pend_gain = pend_gain || pb0 || pb1;
@@ -1709,7 +1713,7 @@ impl S32App {
                 return true;
             }
         }
-        self.pending_gain.iter().any(|p| p.is_some())
+        self.pending_mask != 0
     }
 
     fn resolve_target(&self, ch: usize) -> (u8, u32) {
@@ -1739,11 +1743,12 @@ impl S32App {
         // Software-timed pending_gain path (tri-capable FPGAs use HW REG_GAIN_EXEC).
         let mut legacy_pending = [false; 2];
         for ch in 0..PREAMP_CHANNELS {
-            if let Some((due_tick, target, delta)) = self.pending_gain[ch] {
+            if self.pending_mask & (1 << ch) != 0 {
+                let (due_tick, target, delta) = self.pending_gain[ch];
                 if now_tick.wrapping_sub(due_tick) < (1u64 << 63) {
                     fpga.commit_gain(ch, target, delta);
                     self.q420_applied[ch] = target;
-                    self.pending_gain[ch] = None;
+                    self.pending_mask &= !(1 << ch);
                 } else {
                     legacy_pending[ch / 16] = true;
                 }
@@ -1782,7 +1787,7 @@ impl S32App {
             }
             let fg_bank = ch / 16; // FPGA Bank 0 = ch 0..15, Bank 1 = ch 16..31
             let (target_step, target_q420) = self.resolve_target(ch);
-            let ch_pending = self.pending_gain[ch].is_some() || hw_pending[fg_bank];
+            let ch_pending = self.pending_mask & (1 << ch) != 0 || hw_pending[fg_bank];
 
             if !self.images_valid {
                 self.steps[ch] = target_step;
@@ -1893,7 +1898,8 @@ impl S32App {
                                 q,
                                 gain::ANALOG_CANCEL_RAMP_SAMPLES,
                             );
-                            self.pending_gain[ch] = Some((due_tick, q, delta));
+                            self.pending_gain[ch] = (due_tick, q, delta);
+                            self.pending_mask |= 1 << ch;
                         }
                     }
                 }
