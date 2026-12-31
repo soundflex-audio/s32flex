@@ -293,6 +293,8 @@ fn console_poll(app: &mut S32App, fpga: &mut RegFpga<spi::CompactSpi>, b: &mut b
             let (a67_tx, a67_rx, a67_drp) = fpga.read_aes67_counts();
             board::con_puts("cap=");
             board::con_hex(cap, 8);
+            board::con_puts(" flash_kib=");
+            board::con_dec(u32::from(board::flash_kib()));
             board::con_puts(" pri=");
             board::con_puts(cfg.primary_proto.as_str());
             board::con_puts(" clk=");

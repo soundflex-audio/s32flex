@@ -36,21 +36,59 @@ Reset_Handler:
     isb
     ldr     r0, =_estack         @ re-seat MSP from our own table value
     msr     msp, r0
-    ldr     r0, =_sdata          @ copy .data
-    ldr     r1, =_edata
-    ldr     r2, =_sidata
-2:  cmp     r0, r1
-    bhs     3f
-    ldr     r3, [r2], #4
-    str     r3, [r0], #4
-    b       2b
-3:  ldr     r0, =_sbss           @ zero .bss
+    @ Zero .data and .bss together. Restore aligned runs before executing
+    @ any Rust code, including routines linked for execution from SRAM.
+    ldr     r0, =_sdata
     ldr     r1, =_ebss
     movs    r3, #0
-4:  cmp     r0, r1
-    bhs     5f
+2:  cmp     r0, r1
+    bhs     3f
     str     r3, [r0], #4
-    b       4b
+    b       2b
+3:  ldr     r0, =_runs
+    ldr     r1, [r0, #-4]       @ total encoded bytes
+    ldr     r2, =_deploy_end
+    subs    r2, r2, r0
+    cmp     r1, r2
+    bhi     .Linvalid_init
+    cmp     r1, #0
+    beq     .Linvalid_init
+    tst     r1, #3
+    bne     .Linvalid_init
+    add     r1, r0              @ end of encoded bytes
+    ldr     r2, =_sdata
+    ldr     r3, =_edata
+    ldr     r4, [r0, #-8]
+    sub     r5, r3, r2
+    cmp     r4, r5
+    bne     .Linvalid_init
+    mov     r7, r2              @ end of previous destination
+.Lrun:
+    ldrh    r4, [r0], #2        @ offset in .data
+    ldrh    r5, [r0], #2        @ literal bytes
+    add     r4, r2
+    cmp     r4, r7
+    blo     .Linvalid_init
+    cmp     r5, #0
+    beq     .Linvalid_init
+    orr     r6, r4, r5
+    tst     r6, #3
+    bne     .Linvalid_init
+    add     r7, r4, r5
+    cmp     r7, r3
+    bhi     .Linvalid_init
+    add     r6, r0, r5
+    cmp     r6, r1
+    bhi     .Linvalid_init
+4:  ldr     r6, [r0], #4
+    str     r6, [r4], #4
+    cmp     r4, r7
+    blo     4b
+    cmp     r0, r1
+    blo     .Lrun
+    b       5f
+.Linvalid_init:
+    b       .Linvalid_init      @ fail closed with interrupts still masked
 5:  ldr     r0, =_ebss           @ paint the free stack area (high-water mark)
     mov     r1, sp
     subs    r1, #64
