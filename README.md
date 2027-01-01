@@ -1,12 +1,10 @@
 # S32flex
 
+**Run SoundGrid, AES67 and AES50 on the same device!**
+
 Open-source FPGA and MCU firmware for the Behringer S32 and Midas DL32 stageboxes.
 
-## Development status
-
-The `dev` branch supports SoundGrid, AES67 and AES50 in one firmware pair.
-It is under development. Use matching MCU and FPGA images from the same
-build. The `main` branch supports SoundGrid only.
+Send **all 32 inputs at 96 kHz** to one SoundGrid computer over the two built-in 100 Mb/s ports with LACP.
 
 ## Hardware
 
@@ -27,7 +25,15 @@ Verified on the hardware revision equipped with Lattice ECP5 `LFE5U-25F`, GigaDe
 | MUTE ALL | ✅ | Hold to mute inputs and outputs | Hold to mute inputs and outputs |
 | USB | ✅ | Bootloader, CDC console | Bootloader, CDC console |
 | MIDI IN / OUT | ❌ | - | - |
-| 44.1 / 88.2 / 96 kHz | ✅ | SG 44.1 / 48 / 88.2 / 96 kHz | 48 kHz only |
+| Sample rates | ✅ | SoundGrid 44.1 / 48 / 88.2 / 96 kHz · AES67 48 kHz | 48 kHz only |
+| **96 kHz with LACP** | ✅ | **32 SoundGrid channels to one computer** (11 + 11 + 10, 32 frames per packet)¹ | — |
+| **96 kHz full duplex with LACP** | ✅ | **47 TX / 28 RX** over SoundGrid¹ | — |
+
+¹ Both LACP configurations were tested on an S32 running `357cc68`. In the full-duplex test,
+the S32 sent all 32 inputs to a computer, duplicated 15 of them to a second device
+and received 28 channels from that device. TX and RX count network channels.
+
+<sub>Under development. Use MCU and FPGA images from the same build. The <code>main</code> branch supports SoundGrid only.</sub>
 
 ## Ethernet and routing
 
@@ -45,9 +51,8 @@ the current role, including `probing`, `standby` or `lacp`.
   spanning tree on the logical aggregate as well as member selection.
   Only use an edge port for an endpoint that cannot bridge the network.
 - For management, DHCP requests advertise `S32flex-XXXXXX` using the last
-  three bytes of the main MAC in uppercase hex. Secondary probe traffic
-  omits the hostname. If DHCP is unavailable, check `w` for a link-local
-  address. A subsequent offer alone does not replace a bound AutoIP address.
+  three bytes of the main MAC in uppercase hex. If DHCP is unavailable,
+  use `w` to find the link-local address.
 
 ### SoundGrid bandwidth
 
