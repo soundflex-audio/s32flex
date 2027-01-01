@@ -235,6 +235,9 @@ module receiver(
  output [31:0] drop_a,
  output [31:0] drop_b,
  output reg [31:0] rejected,
+ output [31:0] sg_window,
+ output reg [31:0] token_rej,
+ output sg_playing,
  output reg [31:0] accepted,
  output reg [31:0] aes67_rx_pkts,
  output reg [31:0] aes67_rx_drop,
@@ -279,7 +282,7 @@ module receiver(
  initial begin
   we = 0; when_play = 0; channel = 0;
   fill_valid = 0; fill_err = 0;
-  rejected = 0; accepted = 0; ctrl_drops = 0;
+  rejected = 0; token_rej = 0; accepted = 0; ctrl_drops = 0;
   aes67_rx_pkts = 0; aes67_rx_drop = 0;
   dup_bcast_alert = 0; probe_echo_lock = 0;
   eth_seen_a = 0; eth_seen_b = 0; a50_cand_a = 0; a50_cand_b = 0;
@@ -399,6 +402,13 @@ module receiver(
  wire [63:0] bin64_dec;
  gray64_dec rx_gdec(clk, bin64, bin64_dec);
  reg tag = 0;
+ // Mirror only the RX enable bits, so selecting a bank does not require
+ // eight simultaneous reads of the descriptor RAM. Empty/clock-only routes
+ // terminate playback intentionally.
+ reg [15:0] routed = 0;
+ assign sg_playing = active_bank ? (|routed[15:8]) : (|routed[7:0]);
+ reg [15:0] late_packets = 0, early_packets = 0;
+ assign sg_window = {early_packets, late_packets};
  reg frame_bank = 0;
 
  // Unioned SoundGrid / IPv4-UDP-RTP header registers (mutually exclusive by EtherType)
@@ -611,6 +621,8 @@ module receiver(
 
   // Shadow-bank SG configuration writes (always target ~active_bank)
   if (cfg_wr) begin
+   if (cfg_addr[3:0] == 0)
+    routed[{~active_bank, cfg_addr[6:4]}] <= valid_desc(cfg_data) && (|cfg_data[9:4]);
    if (cfg_addr[3:0] < 4'd4) begin
     case (cfg_addr[1:0])
      2'd0: desc[{~active_bank, cfg_addr[6:4]}]   <= cfg_data[17:0];
@@ -809,6 +821,9 @@ module receiver(
     a67_sub    <= 4'd0;
     frame_bank <= active_bank ^ (sg_audio && use_shadow);
     if (sg_audio) begin
+     if (primary_proto == 0 && !port_sg_masked && !ring_clearing &&
+         dst_mac_m && !token_ok && service == 16'h1001)
+      token_rej <= token_rej + 1'b1;
      if (primary_proto == 2'd0 && !port_sg_masked && !ring_clearing &&
          dst_mac_m && token_ok && (service == 16'h1001)) begin
       state <= MATCH;
@@ -839,6 +854,10 @@ module receiver(
      if (d[9:4] == 6'd0) begin
       state <= FIN;
      end else if (!sg_win_ok) begin
+      // Signed packet age plus playout delay, wrap-safe around ST=0.
+      if ($signed(calc_ahead) < (32'sd4 - $signed({24'd0, stream_lat})))
+       late_packets <= late_packets + 1'b1;
+      else early_packets <= early_packets + 1'b1;
       state <= REJECT;
      end else begin
       base     <= st[10:0] + {3'd0, stream_lat};

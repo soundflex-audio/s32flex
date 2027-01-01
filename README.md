@@ -89,6 +89,15 @@ The twelve hexadecimal words, in order, are
 11. Lost TX packets on B
 12. Dropped control packets
 
+Uppercase `Q` adds two words with matching FPGA firmware. Word 13 packs
+early (upper 16 bits) and late (lower 16 bits) SoundGrid packets that match
+a configured audio stream but fall outside the playback window. Word 14 counts
+SoundGrid audio token mismatches addressed to this device. Use wrapping
+deltas for each field. Word 8 also includes unrelated network traffic.
+The playback miss counter counts per-channel transitions to missing data.
+An empty SoundGrid receive table or a clock-only route ends playback
+intentionally and suppresses this counter while no audio is expected.
+
 Compare counter deltas across a run. A stopped sample timestamp on two
 consecutive 50 ms checks forces mute even if PLL lock remains asserted.
 Recovery requires converter initialization and the usual 500 ms stable period.

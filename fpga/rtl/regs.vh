@@ -39,6 +39,8 @@ localparam [14:0] REG_CNT_TX_LOST_A  = 15'h0020;
 localparam [14:0] REG_CNT_TX_LOST_B  = 15'h0021;
 localparam [14:0] REG_CNT_CTRL_DROP  = 15'h0022;
 localparam [14:0] REG_CNT_MISSES     = 15'h0023;
+localparam [14:0] REG_SG_WINDOW      = 15'h0024;
+localparam [14:0] REG_SG_TOKEN_REJ   = 15'h0025;
 
 // Tri-protocol, Smart Dual-Port, AES50 and AES67 registers (0x0040..0x0063)
 localparam [14:0] REG_TRI_CTRL       = 15'h0040;
