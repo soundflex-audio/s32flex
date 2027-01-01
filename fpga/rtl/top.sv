@@ -187,7 +187,7 @@ module top(
  reg        aes50_en = 0, aes67_tx_en = 0, switch_fwd_en = 0, clk_src_aes50 = 0;
  reg [1:0]  aes50_sys_mode = 2'd0;
  reg        ip_ctrl_rx_en = 0, aes50_clk_rx_en = 0, aes50_port = 0;
- reg        dig_mute = 0, in_mute = 0, pll_aux_inv = 0;
+ reg        fade_out = 0, dig_mute = 0, in_mute = 0, pll_aux_inv = 0;
  reg        a50a_probe_clk_en = 0, a50b_probe_clk_en = 0, a50_probe_pair = 0;
  reg        sg_rx_mask_a = 0, sg_rx_mask_b = 0;
 
@@ -284,7 +284,7 @@ module top(
 
  receiver rx(
   clk, port_a_eth_rx_en, port_b_eth_rx_en, flush_a, flush_b, ra, rb, gray64, now,
-  active_token, active_bank, swap_pulse, mac,
+  active_token, active_bank, swap_pulse, tick, act_armed, act_now, act_st, shadow_token, mac,
   primary_proto, ip_ctrl_rx_en, sg_rx_mask_a, sg_rx_mask_b, ring_clearing,
   clr_dup_bcast, clr_bcast_tbl, clr_probe_echo, clr_eth_seen_a, clr_eth_seen_b, clr_a50_cand,
   rx_cfg_wr, wr_addr[6:0], wd,
@@ -392,7 +392,7 @@ module top(
 
  engine audio(
   PLL_OUT, clk, phase, dbl_aud, {AD_DATA3, AD_DATA2, AD_DATA1, AD_DATA0}, phys_sample, enable[1],
-  (primary_proto != 2'd0), is_aes50, dig_mute, in_mute,
+  (primary_proto != 2'd0), is_aes50, fade_out, dig_mute, in_mute,
   played[31:0], play_valid && enable[1],
   greq, gain_staged, gain_index, goal, delta,
   arm_b0_req, exec_t0, arm_b1_req, exec_t1,
@@ -794,6 +794,7 @@ module top(
     aes50_sys_mode    <= wd[7] ? 2'b00 : wd[7:6];
     ip_ctrl_rx_en     <= wd[8];
     if (!aes50_active && !cutover_busy) aes50_port <= wd[10];
+    fade_out          <= wd[22];
     dig_mute          <= wd[11];
     pll_aux_inv       <= wd[13];
     a50_probe_pair    <= wd[16];
@@ -887,7 +888,7 @@ module top(
 
   case (rd_addr[3:0])
    4'h0: rd_g2 <= {
-    10'd0,
+    9'd0, fade_out,
     rate_44k1, rate_dbl,
     in_mute, sg_rx_mask_b, sg_rx_mask_a, a50_probe_pair, a50b_probe_clk_en, a50a_probe_clk_en,
     pll_aux_inv, 1'b0, dig_mute, aes50_port, aes50_clk_rx_en, ip_ctrl_rx_en,

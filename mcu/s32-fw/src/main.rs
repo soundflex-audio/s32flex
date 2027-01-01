@@ -35,8 +35,11 @@ pub extern "C" fn s32_main() -> ! {
     // SAFETY: single thread of execution, no ISR accesses APP.
     let app = unsafe { &mut *addr_of_mut!(APP) };
     let mut b = board::S32Board;
+    let csr = regs::RCC_CR + 0x24;
+    let reset = regs::r32(csr);
+    regs::w32(csr, reset | (1 << 24));
     let (mut fpga, mac, last_mute_btn) = startup(app, &mut b);
-    run(app, &mut fpga, &mut b, mac, last_mute_btn)
+    run(app, &mut fpga, &mut b, mac, last_mute_btn, reset)
 }
 
 // Release initialization scratch before polling the compact stream tables, even with LTO.
@@ -104,7 +107,11 @@ fn run(
     b: &mut board::S32Board,
     mac: Mac,
     mut last_mute_btn: bool,
+    reset: u32,
 ) -> ! {
+    let mut diag = QuickDiag { words: [0; 12], pos: 0, peak: 0 };
+    diag.words[0] = reset;
+    let mut last_cycle = regs::r32(regs::DWT_CYCCNT);
     let mut last_led_ms = board::millis().wrapping_sub(30);
     loop {
         app.poll(fpga, b);
@@ -118,7 +125,32 @@ fn run(
                 board::pwm_set(if mute_btn { 0 } else { 57 });
             }
         }
-        console_poll(app, fpga, b, mac);
+        console_poll(app, fpga, b, mac, &mut diag);
+        let cycle = regs::r32(regs::DWT_CYCCNT);
+        diag.peak = diag.peak.max(cycle.wrapping_sub(last_cycle));
+        last_cycle = cycle;
+    }
+}
+
+struct QuickDiag {
+    words: [u32; 12],
+    pos: usize,
+    peak: u32,
+}
+
+fn stack_free() -> u32 {
+    extern "C" {
+        static _ebss: u32;
+        static _estack: u32;
+    }
+    // Reset paints this linker-defined gap before entering Rust.
+    unsafe {
+        let start = core::ptr::addr_of!(_ebss) as usize;
+        let mut p = start;
+        while p < core::ptr::addr_of!(_estack) as usize && core::ptr::read_volatile(p as *const u32) == 0xa5a5a5a5 {
+            p += 4;
+        }
+        (p - start) as u32
     }
 }
 
@@ -132,8 +164,32 @@ fn con_ip(ip: [u8; 4]) {
 }
 
 #[inline(never)]
-fn console_poll(app: &mut S32App, fpga: &mut RegFpga<spi::CompactSpi>, b: &mut board::S32Board, mac: Mac) {
+fn console_poll(app: &mut S32App, fpga: &mut RegFpga<spi::CompactSpi>, b: &mut board::S32Board, mac: Mac, diag: &mut QuickDiag) {
+    // One byte per poll, only when the UART can take it immediately.
+    if diag.pos != 0 {
+        if regs::r16(regs::USART1_SR) & 0x80 != 0 && !board::mute_pending() {
+            let i = diag.pos - 1;
+            let last = i == diag.words.len() * 9 - 1;
+            let c = if last { b'\n' } else if i % 9 == 8 { b' ' } else {
+                let nibble = (diag.words[i / 9] >> (4 * (7 - i % 9))) & 15;
+                b"0123456789abcdef"[nibble as usize]
+            };
+            board::con_putc(c);
+            diag.pos = if last { 0 } else { diag.pos + 1 };
+        }
+        return;
+    }
     match board::con_getc() {
+        Some(b'q') => {
+            diag.words[1] = stack_free();
+            diag.words[2] = diag.peak;
+            diag.words[3] = app.clock_stalls;
+            for (i, reg) in [REG_ST_NOW, REG_ACTIVE_TOKEN, REG_CNT_RX_ACC, REG_CNT_RX_REJ,
+                REG_CNT_MISSES, REG_CNT_TX_LOST_A, REG_CNT_TX_LOST_B, REG_CNT_CTRL_DROP].iter().enumerate() {
+                diag.words[4 + i] = fpga.bus.read32(*reg);
+            }
+            diag.pos = 1;
+        }
         Some(b's') => {
             let s = &app.stats;
             for (name, v) in [

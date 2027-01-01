@@ -107,6 +107,7 @@ struct TriMockBoard {
     flash: MockFlash,
     rebooted: bool,
     mute_btn: bool,
+    press_in_fade: bool,
     mute_pulse: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
@@ -121,6 +122,7 @@ impl TriMockBoard {
             flash: MockFlash::new(),
             rebooted: false,
             mute_btn: false,
+            press_in_fade: false,
             mute_pulse: Default::default(),
         }
     }
@@ -144,6 +146,11 @@ impl Board for TriMockBoard {
     }
     fn set_identify(&mut self, _on: bool) {}
     fn feed_watchdog(&mut self) {}
+    fn wait_for_fade(&mut self) {
+        if self.press_in_fade {
+            self.mute_pulse.set(true);
+        }
+    }
     fn mute_switch_active(&mut self) -> bool {
         self.mute_pulse.replace(false) || self.mute_btn
     }
@@ -167,6 +174,7 @@ struct DualBankFakeFpga {
     nco: u32,
     mac: [u8; 6],
     links: LinkStatus,
+    fade_count: usize,
     tri_ctrl: u32,
     ctrl_at_first_tick: Option<u32>,
     press_during_rx: Option<std::rc::Rc<std::cell::Cell<bool>>>,
@@ -225,6 +233,7 @@ impl DualBankFakeFpga {
             nco: NCO_STEP_NOMINAL,
             mac: [0; 6],
             links: LinkStatus { a_up: true, b_up: false },
+            fade_count: 0,
             tri_ctrl: 0,
             ctrl_at_first_tick: None,
             press_during_rx: None,
@@ -435,6 +444,10 @@ impl FpgaPort for DualBankFakeFpga {
     fn write_tri_ctrl(&mut self, val: u32) {
         if (val & TRI_RING_CLR_REQ) != 0 {
             self.ring_clears += 1;
+        }
+        if val & TRI_FADE_OUT != 0 {
+            assert_eq!(val & (TRI_RING_CLR_REQ | TRI_DIG_MUTE), 0);
+            self.fade_count += 1;
         }
         self.tri_ctrl = val & !TRI_RING_CLR_REQ;
     }
@@ -1419,23 +1432,29 @@ fn clean_primary_switch_pll_unlock_and_bank01_gain_exec() {
     assert_eq!(app.mute_state(), MuteState::Muted);
 
     board.ms = 100;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     board.ms = 500;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.mute_state(), MuteState::Muted);
 
     fpga.smart_bcast |= BCAST_PLL_UNLOCK_STICKY;
     board.ms = 550;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.mute_state(), MuteState::Muted);
     assert_eq!(fpga.smart_bcast & BCAST_PLL_UNLOCK_STICKY, 0, "sticky unlock cleared");
 
     board.ms = 600;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     board.ms = 1000;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.mute_state(), MuteState::Muted);
     board.ms = 1150;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.mute_state(), MuteState::Running);
     assert_eq!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
@@ -1445,6 +1464,7 @@ fn clean_primary_switch_pll_unlock_and_bank01_gain_exec() {
     app.backend.set_db(0, 30);
     app.backend.set_db(16, 30);
     board.ms = 1200;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     assert!(fpga.staged_gains.iter().any(|&(ch, _, _)| ch == 0));
     assert!(fpga.staged_gains.iter().any(|&(ch, _, _)| ch == 16));
@@ -1460,9 +1480,16 @@ fn clean_primary_switch_pll_unlock_and_bank01_gain_exec() {
         fpga.pending_b0 = false;
         fpga.pending_b1 = false;
         board.ms = step_ms;
+        fpga.st = board.ms * 48;
         app.poll(&mut fpga, &mut board);
     }
     assert!(app.config_store.is_saved());
+    assert_eq!(fpga.fade_count, 0);
+    board.press_in_fade = true;
+    cfg2.primary_proto = PrimaryProto::SoundGrid;
+    app.set_device_config(cfg2, &mut fpga, &mut board).unwrap();
+    assert_eq!(fpga.fade_count, 1);
+    assert_eq!(fpga.tri_ctrl & (TRI_FADE_OUT | TRI_DIG_MUTE | TRI_IN_MUTE), TRI_DIG_MUTE | TRI_IN_MUTE);
 }
 
 // ============================================================================
@@ -2541,8 +2568,10 @@ fn mute_all_button_forces_muted_and_dig_mute_until_release_delay() {
     app.init(DsproS32::new(MAC_M), MAC_M, &mut fpga, &mut board);
 
     board.ms = 100;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     board.ms = 650;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.mute_state(), MuteState::Running);
     assert_eq!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
@@ -2553,6 +2582,7 @@ fn mute_all_button_forces_muted_and_dig_mute_until_release_delay() {
     fpga.ctrl_at_first_tick = None;
     board.mute_btn = true;
     board.ms = 660;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     assert_eq!(fpga.ctrl_at_first_tick, Some(before | TRI_DIG_MUTE | TRI_IN_MUTE));
     assert_eq!(fpga.ring_clears, clears);
@@ -2562,14 +2592,17 @@ fn mute_all_button_forces_muted_and_dig_mute_until_release_delay() {
 
     board.mute_btn = false;
     board.ms = 670;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.mute_state(), MuteState::Muted);
     assert_ne!(fpga.tri_ctrl & TRI_IN_MUTE, 0);
     board.ms = 1169;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.mute_state(), MuteState::Muted);
     assert_ne!(fpga.tri_ctrl & TRI_IN_MUTE, 0);
     board.ms = 1170;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.mute_state(), MuteState::Running);
     assert_eq!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
@@ -2578,15 +2611,18 @@ fn mute_all_button_forces_muted_and_dig_mute_until_release_delay() {
     // A one-poll press during the release interval must restart the full delay.
     board.mute_btn = true;
     board.ms = 1200;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     for (ms, down) in [(1201, false), (1700, true), (1701, false), (2200, false)] {
         board.ms = ms;
         board.mute_btn = down;
+        fpga.st = board.ms * 48;
         app.poll(&mut fpga, &mut board);
         assert_ne!(fpga.tri_ctrl & TRI_IN_MUTE, 0);
         assert_ne!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
     }
     board.ms = 2201;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.mute_state(), MuteState::Running);
     assert_eq!(fpga.tri_ctrl & (TRI_DIG_MUTE | TRI_IN_MUTE), 0);
@@ -2597,12 +2633,33 @@ fn mute_all_button_forces_muted_and_dig_mute_until_release_delay() {
         fpga.push_rx(Port::A, vec![0; 60]);
     }
     board.ms = 2202;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     let both = TRI_DIG_MUTE | TRI_IN_MUTE;
     assert!(fpga.rx_queue.is_empty());
     assert_eq!(fpga.ctrl_at_rx & both, both);
     assert_eq!(fpga.tri_ctrl & both, both);
     assert_eq!(app.mute_state(), MuteState::Muted);
+    for ms in [2300, 2800] {
+        board.ms = ms;
+        fpga.st = ms * 48;
+        app.poll(&mut fpga, &mut board);
+    }
+    assert_eq!(app.mute_state(), MuteState::Running);
+    for ms in [2850, 2900, 2950] {
+        board.ms = ms;
+        app.poll(&mut fpga, &mut board);
+    }
+    assert_eq!(app.clock_stalls, 1);
+    assert_eq!(fpga.tri_ctrl & both, both);
+    assert_eq!(fpga.fade_count, 0);
+    assert_eq!(app.mute_state(), MuteState::MutedNoClock);
+    for ms in [3000, 3499, 3500] {
+        board.ms = ms;
+        fpga.st = ms * 48;
+        app.poll(&mut fpga, &mut board);
+        assert_eq!(app.mute_state() == MuteState::Running, ms == 3500);
+    }
 }
 
 #[test]
@@ -2718,6 +2775,7 @@ fn multi_rate_app_sg_switch_and_aes50_48k_lock() {
     );
     board.ms = 100;
     fpga.tick = 4_915_200;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
 
     let push_beacon = |fpga: &mut DualBankFakeFpga, st: u32, rate: u32, cookie: u32| {
@@ -2741,6 +2799,7 @@ fn multi_rate_app_sg_switch_and_aes50_48k_lock() {
     push_beacon(&mut fpga, 10_000, 96_000, 2);
     board.ms = 200;
     fpga.tick += 4_915_200;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.sample_rate_hz(), 96_000);
     assert_eq!(board.sample_rate_hz, 96_000);
@@ -2758,6 +2817,7 @@ fn multi_rate_app_sg_switch_and_aes50_48k_lock() {
     push_beacon(&mut fpga, 20_000, 44_100, 3);
     board.ms = 300;
     fpga.tick += 4_915_200;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.sample_rate_hz(), 44_100);
     assert_eq!(board.sample_rate_hz, 44_100);
@@ -2768,6 +2828,7 @@ fn multi_rate_app_sg_switch_and_aes50_48k_lock() {
     push_beacon(&mut fpga, 30_000, 88_200, 4);
     board.ms = 400;
     fpga.tick += 4_515_840;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.sample_rate_hz(), 88_200);
     assert_eq!(board.sample_rate_hz, 88_200);
@@ -2782,6 +2843,7 @@ fn multi_rate_app_sg_switch_and_aes50_48k_lock() {
     assert_eq!(fpga.tri_ctrl & (TRI_RATE_DBL | TRI_RATE_44K1), 0);
     board.ms = 500;
     fpga.tick += 4_515_840;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.sample_rate_hz(), 48_000);
     assert_eq!(board.sample_rate_hz, 48_000);
@@ -2792,6 +2854,7 @@ fn multi_rate_app_sg_switch_and_aes50_48k_lock() {
     push_beacon(&mut fpga, 40_000, 96_000, 5);
     board.ms = 600;
     fpga.tick += 4_915_200;
+    fpga.st = board.ms * 48;
     app.poll(&mut fpga, &mut board);
     assert_eq!(app.sample_rate_hz(), 48_000);
     assert_eq!(fpga.tri_ctrl & (TRI_RATE_DBL | TRI_RATE_44K1), 0);

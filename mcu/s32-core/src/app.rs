@@ -58,6 +58,7 @@ pub trait Board {
     fn millis(&mut self) -> u32;
     fn preamp_write(&mut self, bank: u8, image: &[u8; preamp::IMAGE_BYTES]);
     fn set_mute(&mut self, state: MuteState);
+    fn wait_for_fade(&mut self) {}
     fn set_sample_rate(&mut self, _hz: u32) {}
     /// Re-program on-board ADC/DAC control registers while analog outputs are muted.
     fn reinit_converters(&mut self, _hz: u32) {}
@@ -311,6 +312,10 @@ pub struct S32App {
     last_link_ms: u32,
     last_ptp_off_ms: u32,
     beacon_cfg: BeaconCfg,
+    last_probe_ms: u32,
+    last_probe_st: u32,
+    frozen_probes: u8,
+    pub clock_stalls: u32,
     unmute_since: Option<u32>,
     mute: MuteState,
     dig_mute: bool,
@@ -376,6 +381,10 @@ impl S32App {
             last_link_ms: 0,
             last_ptp_off_ms: 0,
             beacon_cfg: BeaconCfg::OFF,
+            last_probe_ms: 0,
+            last_probe_st: 0,
+            frozen_probes: 0,
+            clock_stalls: 0,
             unmute_since: None,
             mute: MuteState::MutedNoClock,
             dig_mute: true,
@@ -528,6 +537,9 @@ impl S32App {
         self.last_armed_activation = None;
         self.backend.gain_dirty = u32::MAX;
         self.images_valid = false;
+        self.last_probe_ms = board.millis();
+        self.last_probe_st = fpga.sample_time();
+        self.frozen_probes = 0;
         self.mute = MuteState::MutedNoClock;
         self.dig_mute = true;
         self.in_mute = board.mute_switch_active();
@@ -623,6 +635,7 @@ impl S32App {
         self.ptp.set_force_master(cfg.clock_mode == ClockMode::Internal);
 
         if clean_switch {
+            self.prepare_switch(fpga, board);
             self.dig_mute = true;
             self.mute = MuteState::Muted;
             board.set_mute(MuteState::Muted);
@@ -713,6 +726,15 @@ impl S32App {
         }
     }
 
+    fn prepare_switch<F: FpgaPort, B: Board>(&mut self, fpga: &mut F, board: &mut B) {
+        self.check_mute_press(fpga, board);
+        if self.tri_capable && self.mute == MuteState::Running {
+            fpga.write_tri_ctrl(self.tri_ctrl_cache | TRI_FADE_OUT);
+            board.wait_for_fade();
+            self.check_mute_press(fpga, board);
+        }
+    }
+
     fn apply_sample_rate<F: FpgaPort, B: Board>(&mut self, hz: u32, fpga: &mut F, board: &mut B) {
         let rate = match hz {
             44_100 | 48_000 | 88_200 | 96_000 => hz,
@@ -729,6 +751,7 @@ impl S32App {
         {
             return;
         }
+        self.prepare_switch(fpga, board);
         self.sample_rate_hz = rate;
         self.conv_reinit_needed = true;
         self.unmute_since = None;
@@ -900,6 +923,28 @@ impl S32App {
     pub fn poll<F: FpgaPort, B: Board>(&mut self, fpga: &mut F, board: &mut B) {
         self.check_mute_press(fpga, board);
         let now_ms = board.millis();
+        // SysTick runs independently of the FPGA sample clock and PLL lock flag.
+        if self.tri_capable && now_ms.wrapping_sub(self.last_probe_ms) >= 50 {
+            let st = fpga.sample_time();
+            self.last_probe_ms = now_ms;
+            if st != self.last_probe_st {
+                self.frozen_probes = 0;
+            } else if self.frozen_probes < 2 {
+                self.frozen_probes += 1;
+                if self.frozen_probes == 2 {
+                    self.clock_stalls = self.clock_stalls.wrapping_add(1);
+                    self.unmute_since = None;
+                    self.conv_reinit_needed = true;
+                    self.dig_mute = true;
+                    self.in_mute = true;
+                    self.tri_ctrl_cache |= TRI_IN_MUTE | TRI_DIG_MUTE;
+                    fpga.write_tri_ctrl(self.tri_ctrl_cache);
+                    self.mute = MuteState::MutedNoClock;
+                    board.set_mute(self.mute);
+                }
+            }
+            self.last_probe_st = st;
+        }
         let now_tick = fpga.ticks();
         let now_us = self.clock.advance(now_tick);
 
@@ -1960,7 +2005,7 @@ impl S32App {
 
         let stat = fpga.read_smart_stat();
         let bcast = fpga.read_smart_bcast();
-        let pll_locked = (stat & SMART_PLL_LOCKED) != 0;
+        let pll_locked = (stat & SMART_PLL_LOCKED) != 0 && self.frozen_probes < 2;
         let pll_unlock_sticky = (bcast & BCAST_PLL_UNLOCK_STICKY) != 0;
         let ring_clearing = (stat & SMART_RING_CLEARING) != 0;
         self.last_pll_locked = pll_locked;

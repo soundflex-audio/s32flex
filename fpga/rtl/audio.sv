@@ -122,7 +122,7 @@ module engine(
  input active,
  input play_is_pcm,
  input is_aes50,
- input dig_mute,
+ input fade_out, dig_mute,
  input in_mute,
  input [31:0] play_float,
  input play_ok,
@@ -183,7 +183,7 @@ module engine(
  end
 
  (* async_reg="true" *) reg [2:0] gs = 0, ss = 0, ab0 = 0, ab1 = 0;
- (* async_reg="true" *) reg [1:0] mute_s = 0, in_mute_s = 0, pcm_s = 0;
+ (* async_reg="true" *) reg [1:0] fade_s = 0, mute_s = 0, in_mute_s = 0, pcm_s = 0;
  reg window = 0, warmed = 0;
  reg pend_b0 = 0, pend_b1 = 0;
  reg commit_b0 = 0, commit_b1 = 0;
@@ -203,7 +203,9 @@ module engine(
  wire use_float   = id[5] && !play_pcm;
  wire [23:0] dist_abs  = (a > b) ? (a - b) : (b - a);
  wire [23:0] next_gain = (dist_abs <= d || !d) ? b : ((a > b) ? (a - d) : (a + d));
- wire [8:0]  scale     = (mute_aud || !play_ok) ? 9'd0 : ((fade[ch] == 9'd256) ? 9'd256 : (fade[ch] + 9'd1));
+ wire [8:0]  scale     = (mute_aud || !play_ok) ? 9'd0 :
+                         fade_s[1] ? ((fade[ch] < 9'd2) ? 9'd0 : fade[ch] - 9'd2) :
+                         ((fade[ch] == 9'd256) ? 9'd256 : (fade[ch] + 9'd1));
  wire [23:0] out_gain  = {3'd0, scale, 12'd0};
  wire [23:0] in_pcm    = (warmed && active && !in_mute_aud) ? src : 24'd0;
  wire [23:0] fp_pcm    = id[5] ? play_float[23:0] : in_pcm;
@@ -290,6 +292,7 @@ module engine(
   ss        <= {ss[1:0], snap_req};
   ab0       <= {ab0[1:0], arm_b0_req};
   ab1       <= {ab1[1:0], arm_b1_req};
+  fade_s    <= {fade_s[0], fade_out};
   mute_s    <= {mute_s[0], dig_mute};
   in_mute_s <= {in_mute_s[0], in_mute};
   pcm_s     <= {pcm_s[0], play_is_pcm};
