@@ -21,6 +21,12 @@ static MUTE_PENDING: AtomicBool = AtomicBool::new(false);
 static MUTE_LAST_TICK: AtomicBool = AtomicBool::new(false);
 static TICKS_MS: AtomicU32 = AtomicU32::new(0);
 static CONV_DBL: AtomicU32 = AtomicU32::new(0);
+// Foreground-only console capture: 0 = live output, bit 31 = capturing (bit 30 = captured byte
+// in bits 7..0; otherwise low bits hold remaining skip count). No ISR calls con_putc.
+static CON_CAP: AtomicU32 = AtomicU32::new(0);
+const CAP_ACTIVE: u32 = 0x8000_0000;
+const CAP_DONE: u32 = 0xC000_0000;
+const CAP_DONE_BIT: u32 = 0x4000_0000;
 
 const POLL_LIMIT: u32 = 1_000_000;
 
@@ -146,7 +152,33 @@ pub fn mute_pending() -> bool {
     MUTE_PENDING.load(Ordering::Relaxed)
 }
 
+pub fn con_cap_start(skip: u16) {
+    CON_CAP.store(CAP_ACTIVE | u32::from(skip), Ordering::Relaxed);
+}
+
+pub fn con_cap_done() -> bool {
+    (CON_CAP.load(Ordering::Relaxed) & CAP_DONE_BIT) != 0
+}
+
+pub fn con_cap_end() -> Option<u8> {
+    let cap = CON_CAP.load(Ordering::Relaxed);
+    CON_CAP.store(0, Ordering::Relaxed);
+    ((cap & CAP_DONE_BIT) != 0).then_some(cap as u8)
+}
+
 pub fn con_putc(c: u8) {
+    let cap = CON_CAP.load(Ordering::Relaxed);
+    if cap != 0 {
+        if (cap & CAP_DONE_BIT) == 0 {
+            let next = if cap == CAP_ACTIVE {
+                CAP_DONE | u32::from(c)
+            } else {
+                cap - 1
+            };
+            CON_CAP.store(next, Ordering::Relaxed);
+        }
+        return;
+    }
     // A diagnostic line may be truncated rather than blocking a new press.
     while (r16(USART1_SR) & 0x0080) == 0 {
         if mute_pending() {
