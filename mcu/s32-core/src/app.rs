@@ -204,8 +204,35 @@ struct Emit<'a, F: FpgaPort> {
     mac: Mac,
     port: Port,
     allow_beacon: bool,
+    armed_beacon_st: Option<u32>,
     beacon_cfg: &'a mut BeaconCfg,
     stats: &'a mut Stats,
+}
+
+fn resolve_beacon_transition(
+    armed_st: Option<u32>,
+    trans_state: u32,
+    trans_value: u32,
+) -> (u32, u32) {
+    if let Some(st) = armed_st {
+        if trans_state == 5 || trans_state == 0 {
+            return (5, st);
+        }
+    }
+    (trans_state, trans_value)
+}
+
+fn write_beacon_cfg<F: FpgaPort>(
+    beacon_cfg: &mut BeaconCfg,
+    stats: &mut Stats,
+    fpga: &mut F,
+    next: BeaconCfg,
+) {
+    if next != *beacon_cfg {
+        fpga.set_beacon(next);
+        *beacon_cfg = next;
+        stats.beacon_updates += 1;
+    }
 }
 
 fn sync_opcode(payload: &[u8]) -> Option<u8> {
@@ -222,18 +249,19 @@ impl<F: FpgaPort> Emit<'_, F> {
             }
             if let Some(body) = tx.payload.get(HEADER_LEN..) {
                 if let Some(b) = SyncBeacon::decode_body(body) {
+                    let (transition_state, transition_value) = resolve_beacon_transition(
+                        self.armed_beacon_st,
+                        b.transition_state,
+                        b.transition_value,
+                    );
                     let next = BeaconCfg {
                         enable: true,
                         vlan: tx.vlan_tci.is_some(),
                         port: self.port,
-                        transition_state: b.transition_state,
-                        transition_value: b.transition_value,
+                        transition_state,
+                        transition_value,
                     };
-                    if next != *self.beacon_cfg {
-                        self.fpga.set_beacon(next);
-                        *self.beacon_cfg = next;
-                        self.stats.beacon_updates += 1;
-                    }
+                    write_beacon_cfg(self.beacon_cfg, self.stats, self.fpga, next);
                 }
             }
             return;
@@ -448,6 +476,40 @@ impl S32App {
         self.sync_good_samples = 0;
         self.last_sync_us = u64::MAX;
     }
+    fn armed_beacon_st(&self) -> Option<u32> {
+        if self.tri_capable {
+            self.programmed_activation.map(|(_, st)| st)
+        } else {
+            None
+        }
+    }
+    fn sync_master_beacon<F: FpgaPort>(&mut self, fpga: &mut F, allow_new_five: bool) {
+        let allow_beacon = !self.tri_capable
+            || self.config_store.applied().primary_proto == PrimaryProto::SoundGrid;
+        if !allow_beacon || !self.node.is_clock_master() || !self.beacon_cfg.enable {
+            return;
+        }
+        let (raw_state, raw_value) = self.node.clock().transition();
+        let armed_st = self.armed_beacon_st();
+        if raw_state == 5 && !allow_new_five && armed_st.is_none() {
+            return;
+        }
+        let port = if self.tri_capable {
+            self.smart_port.role().primary_eth()
+        } else {
+            self.mode.primary()
+        };
+        let (transition_state, transition_value) =
+            resolve_beacon_transition(armed_st, raw_state, raw_value);
+        let next = BeaconCfg {
+            enable: true,
+            vlan: self.beacon_cfg.vlan,
+            port,
+            transition_state,
+            transition_value,
+        };
+        write_beacon_cfg(&mut self.beacon_cfg, &mut self.stats, fpga, next);
+    }
     fn sync_clock_to_hw<F: FpgaPort>(&mut self, fpga: &mut F) {
         let (tick, st) = fpga.tick_and_st();
         let us = self.clock.advance(tick);
@@ -649,8 +711,13 @@ impl S32App {
                 self.servo.enter_soe();
             }
             if cfg.primary_proto != PrimaryProto::SoundGrid && self.beacon_cfg.enable {
-                self.beacon_cfg.enable = false;
-                fpga.set_beacon(self.beacon_cfg);
+                let next = BeaconCfg {
+                    enable: false,
+                    transition_state: 0,
+                    transition_value: 1,
+                    ..self.beacon_cfg
+                };
+                write_beacon_cfg(&mut self.beacon_cfg, &mut self.stats, fpga, next);
             }
             self.write_tri_ctrl(fpga, true);
             fpga.write_smart_clr(SMART_CLR_PLL_UNLOCK | SMART_CLR_AUX_OVF);
@@ -1065,12 +1132,14 @@ impl S32App {
 
         {
             let allow_beacon = !self.tri_capable || primary_proto == PrimaryProto::SoundGrid;
+            let armed_beacon_st = self.armed_beacon_st();
             let mut emit = Emit {
                 fpga: &mut *fpga,
                 buf: &mut self.tx_buf,
                 mac: self.mac,
                 port,
                 allow_beacon,
+                armed_beacon_st,
                 beacon_cfg: &mut self.beacon_cfg,
                 stats: &mut self.stats,
             };
@@ -1130,8 +1199,11 @@ impl S32App {
                     self.mode = mode;
                     fpga.set_port_mode(mode);
                     if self.beacon_cfg.enable && self.beacon_cfg.port != mode.primary() {
-                        self.beacon_cfg.port = mode.primary();
-                        fpga.set_beacon(self.beacon_cfg);
+                        let next = BeaconCfg {
+                            port: mode.primary(),
+                            ..self.beacon_cfg
+                        };
+                        write_beacon_cfg(&mut self.beacon_cfg, stats, fpga, next);
                     }
                     self.streams_dirty = true;
                 }
@@ -1167,8 +1239,11 @@ impl S32App {
                     _ => PortMode::SingleA,
                 };
                 if self.beacon_cfg.enable && self.beacon_cfg.port != new_role.primary_eth() {
-                    self.beacon_cfg.port = new_role.primary_eth();
-                    fpga.set_beacon(self.beacon_cfg);
+                    let next = BeaconCfg {
+                        port: new_role.primary_eth(),
+                        ..self.beacon_cfg
+                    };
+                    write_beacon_cfg(&mut self.beacon_cfg, &mut self.stats, fpga, next);
                 }
                 self.streams_dirty = true;
                 self.aes67_shadow_dirty = true;
@@ -1330,6 +1405,7 @@ impl S32App {
         let Some(eth) = parse_eth_frame(frame) else {
             return;
         };
+        let armed_beacon_st = self.armed_beacon_st();
         let Some(dev) = self.dev.as_mut() else {
             return;
         };
@@ -1341,6 +1417,7 @@ impl S32App {
             mac: self.mac,
             port: tx_port,
             allow_beacon: sg_primary,
+            armed_beacon_st,
             beacon_cfg: &mut self.beacon_cfg,
             stats: &mut self.stats,
         };
@@ -1573,8 +1650,13 @@ impl S32App {
                     self.streams_dirty = true;
                 }
                 if self.beacon_cfg.enable {
-                    self.beacon_cfg.enable = false;
-                    fpga.set_beacon(self.beacon_cfg);
+                    let next = BeaconCfg {
+                        enable: false,
+                        transition_state: 0,
+                        transition_value: 1,
+                        ..self.beacon_cfg
+                    };
+                    write_beacon_cfg(&mut self.beacon_cfg, &mut self.stats, fpga, next);
                 }
             }
             Some(NodeEvent::Clock(ClockEvent::Locked { .. })) => {
@@ -1621,6 +1703,9 @@ impl S32App {
                 let bank_busy = (fpga.read_smart_bcast() & BCAST_BANK_BUSY) != 0;
                 // Never overwrite shadow tables or fire swap_now while ACT_ST is armed or bank_busy == 1.
                 if act_armed || bank_busy {
+                    if self.programmed_activation.is_some() {
+                        self.sync_master_beacon(fpga, false);
+                    }
                     return;
                 }
             }
@@ -1765,17 +1850,26 @@ impl S32App {
                     let act_armed = (fpga.read_act_ctrl() & ACT_CTRL_ARM) != 0;
                     let bank_busy = (fpga.read_smart_bcast() & BCAST_BANK_BUSY) != 0;
                     if act_armed || bank_busy {
+                        if self.programmed_activation.is_some() {
+                            self.sync_master_beacon(fpga, false);
+                        }
                         return;
                     }
                     let (eff_a67_en, eff_a67_pm) =
                         self.effective_aes67_tx_masks(self.config_store.applied().aes67_tx_cfg);
                     fpga.write_aes67_tx_shadow(eff_a67_en, eff_a67_pm);
                 }
+                // Sync beacon transition registers before arming ACT_CTRL_ARM so hardware beacons
+                // never observe act_armed == 1 with stale transition_state/value; tx.sv masks
+                // transition_state == 5 whenever act_armed == 0.
+                self.sync_master_beacon(fpga, true);
                 fpga.arm_stream_swap_ex(Some(st), self.tri_capable);
                 self.programmed_activation = Some((tok, st));
                 self.last_armed_activation = Some((tok, st));
+                return;
             }
         }
+        self.sync_master_beacon(fpga, false);
     }
 
     fn has_pending_gain<F: FpgaPort>(&self, fpga: &mut F) -> bool {
