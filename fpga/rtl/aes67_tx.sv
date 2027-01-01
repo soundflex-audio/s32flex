@@ -36,7 +36,8 @@ module aes67_tx(
  output [2:0] tx_b,
  output [3:0] act_en_out,
  output [3:0] act_port_out,
- output reg [31:0] tx_pkts
+ output reg [31:0] tx_pkts,
+ input [31:0] cyc_now
 );
  initial begin tx_pkts = 0; end
  `include "common.vh"
@@ -68,7 +69,7 @@ module aes67_tx(
                      : ((p_phase == 6'd0 && cfg_dirty) ? cfg_port : act_port);
  wire [31:0] epoch_off = (p_phase == 6'd0) ? ptp_off : ptp_off_latched;
  wire [5:0]  trig_row  = phys_now[5:0] - 6'd48;
- wire [31:0] trig_ts   = (phys_now - 32'd48) + epoch_off;
+ wire [31:0] trig_ts   = (cyc_now - 32'd48) + epoch_off;
 
  // TX serializer FSM (shared across ports since streams stagger by 250 us > 97 us frame time)
  localparam [1:0] ST_IDLE = 2'd0, ST_PRE = 2'd1, ST_BODY = 2'd2, ST_FCS = 2'd3;

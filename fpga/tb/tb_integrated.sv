@@ -634,6 +634,10 @@ module tb_integrated;
   spi_r64_tick(tk1);
   check(tk0 >= 64'h0000_0001_ffff_ff20 && tk0 < 64'h0000_0002_0000_0400, "64-bit tick atomic across 32-bit wrap");
   check(tk1 > tk0 && (tk1 - tk0) < 2000, "64-bit tick monotonic after 32-bit wrap");
+  // Restore hardware invariant cycles == {phys_sample, phase} after the wrap test poke.
+  @(negedge pll_out);
+  dut.media.cycles     = {22'd0, dut.media.phys_sample, dut.media.phase};
+  dut.media.cyc_sample = dut.media.phys_sample;
 
   // MDIO bit-bang drive 1, drive 0, read external 1/0, and phy_rst_force
   spi_w32(REG_PHY_MDIO, 32'h00000008); // assert reset

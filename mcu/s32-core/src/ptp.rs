@@ -302,10 +302,17 @@ impl PtpEngine {
             _ => 48_000,
         };
         if self.sample_rate_hz != rate {
+            let old_den = self.ns_ratio().1;
             self.sample_rate_hz = rate;
-            self.rem = 0;
+            if self.ns_ratio().1 != old_den {
+                self.rem = 0;
+            }
             self.locked_samples = 0;
         }
+    }
+
+    const fn tick_shift(&self) -> u32 {
+        if self.sample_rate_hz >= 88_200 { 9 } else { 10 }
     }
 
     const fn ns_ratio(&self) -> (u64, u64) {
@@ -349,22 +356,40 @@ impl PtpEngine {
     }
 
     /// Compute RTP timestamp at `self.sample_rate_hz` (`floor(ptp_ns * rate / 1e9)` mod 2^32).
+    /// Evaluates in the exact rational tick domain to avoid 1 ns truncation jitter and negative-ns wrap.
     pub fn rtp_ts_at(&self, tick: u64) -> u32 {
-        let ns = self.ptp_ns_at(tick) as u64;
-        let rate = u128::from(self.sample_rate_hz);
-        ((u128::from(ns) * rate + (rate * 2 / 3)) / 1_000_000_000) as u32
+        let (ns_num, ns_den) = self.ns_ratio();
+        let shift = self.tick_shift();
+        let mask = (1u64 << shift) - 1;
+        let rate = i128::from(self.sample_rate_hz);
+        let den = i128::from(ns_den);
+        let scale = 1_000_000_000u128 * u128::from(ns_den);
+
+        // For all supported rates, `ns_num * rate * (1 << shift) == 1e9 * ns_den`.
+        let whole_samples = (tick >> shift).wrapping_sub(self.base_tick >> shift) as u32;
+        let sub_tick = i128::from((tick & mask) as i64 - (self.base_tick & mask) as i64);
+        let total_ns = i128::from(self.base_ns) + i128::from(self.epoch_offset_ns);
+        let num = total_ns * (den * rate)
+            + i128::from(self.rem) * rate
+            + sub_tick * (i128::from(ns_num) * rate);
+        whole_samples.wrapping_add(floor_div_i128_u128(num, scale))
     }
 
-    /// Compute `REG_AES67_TX_PTP_OFF` = `rtp_ts(tick) - phys_sample(tick)`.
+    /// Compute `REG_AES67_TX_PTP_OFF` = `rtp_ts(tick_aligned) - (tick >> shift)`.
+    /// Anchors `tick` to the `2^shift`-tick sample boundary so polling phase cannot cause ±1 jitter.
     pub fn tx_ptp_offset(&self, tick: u64) -> u32 {
-        let shift = if self.sample_rate_hz >= 88_200 { 9 } else { 10 };
-        let phys_sample = (tick >> shift) as u32;
-        self.rtp_ts_at(tick).wrapping_sub(phys_sample)
+        let shift = self.tick_shift();
+        let aligned = tick & !((1u64 << shift) - 1);
+        self.rtp_ts_at(aligned).wrapping_sub((aligned >> shift) as u32)
     }
 
-    /// Compute `REG_AES67_RX_OFF` = `rtp_ts(tick) - st_now`.
+    /// Compute `REG_AES67_RX_OFF` = `rtp_ts(tick_aligned) - st_now`.
+    /// Anchors `tick` to the `2^shift`-tick sample boundary to avoid sub-sample ±1 jitter
+    /// while `phase[9:0] == cycles[9:0]`.
     pub fn rx_ptp_offset(&self, tick: u64, st_now: u32) -> u32 {
-        self.rtp_ts_at(tick).wrapping_sub(st_now)
+        let shift = self.tick_shift();
+        let aligned = tick & !((1u64 << shift) - 1);
+        self.rtp_ts_at(aligned).wrapping_sub(st_now)
     }
 
     /// Poll single-flight `tx_ts_arm` completion and periodic Master/Slave transmissions.
@@ -716,6 +741,18 @@ impl PtpEngine {
 impl Default for PtpEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn floor_div_i128_u128(num: i128, den: u128) -> u32 {
+    let mag = num.unsigned_abs();
+    let q = (mag / den) as u32;
+    if num >= 0 {
+        q
+    } else if mag % den == 0 {
+        q.wrapping_neg()
+    } else {
+        q.wrapping_neg().wrapping_sub(1)
     }
 }
 

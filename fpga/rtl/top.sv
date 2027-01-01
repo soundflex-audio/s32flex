@@ -117,13 +117,14 @@ module top(
  reg [31:0] load_val = 0;
  reg        rate_dbl = 0, rate_44k1 = 0;
  wire [9:0]  phase;
- wire [31:0] local_st, phys_sample, now, phys_now;
+ wire [31:0] local_st, phys_sample, now, phys_now, cyc_now;
  wire        tick, beat, st_jam, dbl_aud, r44_aud;
  wire [63:0] gray64;
 
  media_time media(
   PLL_OUT, clk, rate_dbl, rate_44k1, load_req, load_tick, load_val,
-  phase, local_st, phys_sample, now, phys_now, tick, beat, st_jam, gray64, dbl_aud, r44_aud
+  phase, local_st, phys_sample, now, phys_now, tick, beat, st_jam, gray64, dbl_aud, r44_aud,
+  cyc_now
  );
 
  // TDM8 converter clocks (MCLK = BCLK = 256*Fs: 12.288/11.2896 MHz 1x, 24.576/22.5792 MHz 2x)
@@ -472,7 +473,8 @@ module top(
   hist_addr_a67, (tdm_slot_d == 2'd2), hist_pcm_q,
   a67_grant_a, a67_grant_b,
   a67_req_a, a67_req_b, a67_act_a, a67_act_b, a67_tx_a, a67_tx_b,
-  a67_act_en, a67_act_port, aes67_tx_pkts
+  a67_act_en, a67_act_port, aes67_tx_pkts,
+  cyc_now
  );
 
  // Shared control TX buffer + busy-safe REG_TX_CTRL + egress SFD timestamping

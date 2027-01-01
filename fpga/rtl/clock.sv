@@ -19,11 +19,13 @@ module media_time(
  output reg st_jam,
  output reg [63:0] gray64,
  output reg dbl_aud,
- output reg r44_aud
+ output reg r44_aud,
+ output reg [31:0] cyc_now
 );
  initial begin
   phase = 0; aud_st = 0; phys_sample = 0; now = 0; phys_now = 0;
   tick = 0; beat = 0; st_jam = 0; gray64 = 0; dbl_aud = 0; r44_aud = 0;
+  cyc_now = 0;
  end
 
  reg [63:0] cycles = 0, code = 0;
@@ -34,8 +36,12 @@ module media_time(
  reg load_pending = 0;
  reg [63:0] load_tick_a = 0;
  reg [31:0] load_val_a = 0;
+ reg [31:0] cyc_sample = 0;
 
- wire end_sample = dbl_aud ? (phase[8:0] == 9'h1ff) : (phase == 10'h3ff);
+ wire [63:0] cycles_next = cycles + 64'd1;
+ // On odd-sample 2x->1x exit (cycles_next[9:0]==512), finish phase 512..1023 so phase[9:0]==cycles[9:0] resumes.
+ wire merge_2x_to_1x = dbl_aud && !dbl_s[1] && (phase[8:0] == 9'h1ff) && (cycles_next[9:0] == 10'h200);
+ wire end_sample = dbl_aud ? ((phase[8:0] == 9'h1ff) && !merge_2x_to_1x) : (phase == 10'h3ff);
  wire [13:0] beat_max = dbl_aud ? (r44_aud ? 14'd8819 : 14'd9599)
                                 : (r44_aud ? 14'd4409 : 14'd4799);
 
@@ -55,11 +61,16 @@ module media_time(
    load_val_a   <= load_val;
   end
 
-  cycles <= cycles + 64'd1;
-  code   <= cycles ^ (cycles >> 1);
+  cycles <= cycles_next;
+  code   <= cycles_next ^ (cycles_next >> 1);
+  if (merge_2x_to_1x) begin
+   dbl_aud <= 1'b0;
+   r44_aud <= r44_s[1];
+  end
   if (end_sample) begin
    phase       <= 10'd0;
    phys_sample <= phys_sample + 32'd1;
+   cyc_sample  <= dbl_s[1] ? (phys_sample + 32'd1) : cycles_next[41:10];
    dbl_aud     <= dbl_s[1];
    r44_aud     <= r44_s[1];
    if (load_pending) begin
@@ -90,6 +101,7 @@ module media_time(
   if (sync[2] != sync[1]) begin
    now      <= aud_st;
    phys_now <= phys_sample;
+   cyc_now  <= cyc_sample;
    tick     <= 1'b1;
    beat     <= is_beat;
    if (jam_seen != jam_tgl) begin
