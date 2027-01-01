@@ -154,7 +154,13 @@ fn console_poll(app: &mut S32App, fpga: &mut RegFpga<spi::CompactSpi>, b: &mut b
             let id = fpga.bus.read32(REG_ID);
             let ctrl = fpga.bus.read32(REG_CTRL);
             let t0 = fpga.ticks();
-            board::delay_ms(10);
+            let started = board::millis();
+            while board::millis().wrapping_sub(started) < 10 {
+                if board::mute_pending() {
+                    return;
+                }
+                cortex_m::asm::nop();
+            }
             board::iwdg_feed();
             let dt = fpga.ticks().wrapping_sub(t0) as u32;
             let st = fpga.bus.read32(REG_ST_NOW);

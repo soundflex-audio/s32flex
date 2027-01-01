@@ -107,6 +107,7 @@ struct TriMockBoard {
     flash: MockFlash,
     rebooted: bool,
     mute_btn: bool,
+    mute_pulse: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl TriMockBoard {
@@ -120,6 +121,7 @@ impl TriMockBoard {
             flash: MockFlash::new(),
             rebooted: false,
             mute_btn: false,
+            mute_pulse: Default::default(),
         }
     }
 }
@@ -143,7 +145,7 @@ impl Board for TriMockBoard {
     fn set_identify(&mut self, _on: bool) {}
     fn feed_watchdog(&mut self) {}
     fn mute_switch_active(&mut self) -> bool {
-        self.mute_btn
+        self.mute_pulse.replace(false) || self.mute_btn
     }
     fn flash_read_page(&mut self, page_idx: u8, offset: usize, out: &mut [u8]) -> bool {
         self.flash.read_page(page_idx, offset, out)
@@ -166,6 +168,9 @@ struct DualBankFakeFpga {
     mac: [u8; 6],
     links: LinkStatus,
     tri_ctrl: u32,
+    ctrl_at_first_tick: Option<u32>,
+    press_during_rx: Option<std::rc::Rc<std::cell::Cell<bool>>>,
+    ctrl_at_rx: u32,
     smart_stat: u32,
     smart_bcast: u32,
     ctrl_drops: u32,
@@ -221,6 +226,9 @@ impl DualBankFakeFpga {
             mac: [0; 6],
             links: LinkStatus { a_up: true, b_up: false },
             tri_ctrl: 0,
+            ctrl_at_first_tick: None,
+            press_during_rx: None,
+            ctrl_at_rx: 0,
             smart_stat: SMART_PLL_LOCKED,
             smart_bcast: BCAST_BRIDGE_IDLE | BCAST_ETH_SEEN_A,
             ctrl_drops: 0,
@@ -289,6 +297,7 @@ impl FpgaPort for DualBankFakeFpga {
         REG_CAP_TRI_V1
     }
     fn ticks(&mut self) -> u64 {
+        self.ctrl_at_first_tick.get_or_insert(self.tri_ctrl);
         self.tick
     }
     fn sample_time(&mut self) -> u32 {
@@ -300,6 +309,10 @@ impl FpgaPort for DualBankFakeFpga {
     fn rx_pop(&mut self, buf: &mut [u8]) -> Option<RxMeta> {
         if self.rx_queue.is_empty() {
             return None;
+        }
+        self.ctrl_at_rx = self.tri_ctrl;
+        if let Some(pulse) = self.press_during_rx.take() {
+            pulse.set(true);
         }
         let (meta, data) = self.rx_queue.remove(0);
         self.tick = self.tick.wrapping_add(self.rx_pop_tick_step);
@@ -2535,9 +2548,14 @@ fn mute_all_button_forces_muted_and_dig_mute_until_release_delay() {
     assert_eq!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
     assert_eq!(fpga.tri_ctrl & TRI_IN_MUTE, 0);
 
+    let before = fpga.tri_ctrl;
+    let clears = fpga.ring_clears;
+    fpga.ctrl_at_first_tick = None;
     board.mute_btn = true;
     board.ms = 660;
     app.poll(&mut fpga, &mut board);
+    assert_eq!(fpga.ctrl_at_first_tick, Some(before | TRI_DIG_MUTE | TRI_IN_MUTE));
+    assert_eq!(fpga.ring_clears, clears);
     assert_eq!(app.mute_state(), MuteState::Muted);
     assert_ne!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
     assert_ne!(fpga.tri_ctrl & TRI_IN_MUTE, 0);
@@ -2556,6 +2574,35 @@ fn mute_all_button_forces_muted_and_dig_mute_until_release_delay() {
     assert_eq!(app.mute_state(), MuteState::Running);
     assert_eq!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
     assert_eq!(fpga.tri_ctrl & TRI_IN_MUTE, 0);
+
+    // A one-poll press during the release interval must restart the full delay.
+    board.mute_btn = true;
+    board.ms = 1200;
+    app.poll(&mut fpga, &mut board);
+    for (ms, down) in [(1201, false), (1700, true), (1701, false), (2200, false)] {
+        board.ms = ms;
+        board.mute_btn = down;
+        app.poll(&mut fpga, &mut board);
+        assert_ne!(fpga.tri_ctrl & TRI_IN_MUTE, 0);
+        assert_ne!(fpga.tri_ctrl & TRI_DIG_MUTE, 0);
+    }
+    board.ms = 2201;
+    app.poll(&mut fpga, &mut board);
+    assert_eq!(app.mute_state(), MuteState::Running);
+    assert_eq!(fpga.tri_ctrl & (TRI_DIG_MUTE | TRI_IN_MUTE), 0);
+
+    // A momentary press during the first transfer must silence the next one.
+    fpga.press_during_rx = Some(board.mute_pulse.clone());
+    for _ in 0..2 {
+        fpga.push_rx(Port::A, vec![0; 60]);
+    }
+    board.ms = 2202;
+    app.poll(&mut fpga, &mut board);
+    let both = TRI_DIG_MUTE | TRI_IN_MUTE;
+    assert!(fpga.rx_queue.is_empty());
+    assert_eq!(fpga.ctrl_at_rx & both, both);
+    assert_eq!(fpga.tri_ctrl & both, both);
+    assert_eq!(app.mute_state(), MuteState::Muted);
 }
 
 #[test]
