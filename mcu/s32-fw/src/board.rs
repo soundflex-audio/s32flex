@@ -9,12 +9,16 @@
 //!   and dual 16-channel preamp shift chains (PB0 bank 1: ch 1..16, PC5 bank 0: ch 17..32)
 
 use crate::regs::*;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use s32_core::app::{Board, MuteState};
 use s32_core::config::{config_page_base, FlashStorage, RECORD_AREA};
 use s32_core::preamp::IMAGE_BYTES;
 use soundflex_protocol::eth::Mac;
 
+// A short press during slow foreground work must survive until the next
+// SPI transaction boundary. Only the foreground ever talks to the FPGA.
+static MUTE_PENDING: AtomicBool = AtomicBool::new(false);
+static MUTE_LAST_TICK: AtomicBool = AtomicBool::new(false);
 static TICKS_MS: AtomicU32 = AtomicU32::new(0);
 static CONV_DBL: AtomicU32 = AtomicU32::new(0);
 
@@ -120,6 +124,11 @@ pub fn systick_init() {
 
 pub fn systick_isr() {
     TICKS_MS.fetch_add(1, Ordering::Relaxed);
+    let down = mute_button_down();
+    if down && !MUTE_LAST_TICK.load(Ordering::Relaxed) {
+        MUTE_PENDING.store(true, Ordering::Relaxed);
+    }
+    MUTE_LAST_TICK.store(down, Ordering::Relaxed);
 }
 
 pub fn millis() -> u32 {
@@ -133,8 +142,17 @@ pub fn delay_ms(ms: u32) {
     }
 }
 
+pub fn mute_pending() -> bool {
+    MUTE_PENDING.load(Ordering::Relaxed)
+}
+
 pub fn con_putc(c: u8) {
-    while (r16(USART1_SR) & 0x0080) == 0 {}
+    // A diagnostic line may be truncated rather than blocking a new press.
+    while (r16(USART1_SR) & 0x0080) == 0 {
+        if mute_pending() {
+            return;
+        }
+    }
     w16(USART1_DR, u16::from(c));
     #[cfg(feature = "usb-cdc")]
     crate::usbcdc::putc(c);
@@ -587,7 +605,7 @@ impl Board for S32Board {
     }
 
     fn mute_switch_active(&mut self) -> bool {
-        mute_button_down()
+        MUTE_PENDING.swap(false, Ordering::Relaxed) || mute_button_down()
     }
 
     fn flash_read_page(&mut self, page_idx: u8, offset: usize, out: &mut [u8]) -> bool {

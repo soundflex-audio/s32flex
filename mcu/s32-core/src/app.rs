@@ -530,7 +530,7 @@ impl S32App {
         self.images_valid = false;
         self.mute = MuteState::MutedNoClock;
         self.dig_mute = true;
-        self.in_mute = false;
+        self.in_mute = board.mute_switch_active();
         self.sample_rate_hz = 48_000;
         self.conv_reinit_needed = false;
         board.set_sample_rate(48_000);
@@ -877,7 +877,28 @@ impl S32App {
         }
     }
 
+    // Assertion only. Never wait for switch debounce or a network batch before
+    // silencing the input and output paths. Release stays in update_mute with the clock interlocks.
+    fn check_mute_press<F: FpgaPort, B: Board>(&mut self, fpga: &mut F, board: &mut B) {
+        if !board.mute_switch_active() {
+            return;
+        }
+        self.unmute_since = None;
+        if self.tri_capable && (!self.in_mute || !self.dig_mute) {
+            self.in_mute = true;
+            self.dig_mute = true;
+            // Preserve port and clock settings. The cache excludes the ring-clear pulse.
+            self.tri_ctrl_cache |= TRI_IN_MUTE | TRI_DIG_MUTE;
+            fpga.write_tri_ctrl(self.tri_ctrl_cache);
+        }
+        if self.mute == MuteState::Running {
+            self.mute = MuteState::Muted;
+            board.set_mute(self.mute);
+        }
+    }
+
     pub fn poll<F: FpgaPort, B: Board>(&mut self, fpga: &mut F, board: &mut B) {
+        self.check_mute_press(fpga, board);
         let now_ms = board.millis();
         let now_tick = fpga.ticks();
         let now_us = self.clock.advance(now_tick);
@@ -896,10 +917,14 @@ impl S32App {
             self.mode.primary()
         };
 
-        for _ in 0..MAX_RX_PER_POLL {
+        for i in 0..MAX_RX_PER_POLL {
+            if i != 0 {
+                self.check_mute_press(fpga, board);
+            }
             let Some(meta) = fpga.rx_pop(&mut self.rx_buf) else {
                 break;
             };
+            self.check_mute_press(fpga, board);
             self.last_rx_len = meta.len as u16;
             self.stats.rx_frames += 1;
             let len = meta.len;
@@ -1176,6 +1201,7 @@ impl S32App {
             }
         }
 
+        self.check_mute_press(fpga, board);
         self.sync_streams(fpga);
 
         self.apply_controls(now_ms, now_tick, fpga, board);
@@ -1185,11 +1211,12 @@ impl S32App {
         }
 
         if self.tri_capable && self.config_store.save_pending() {
+            self.check_mute_press(fpga, board);
             let pend = self.has_pending_gain(fpga);
             let _ = self.config_store.save_if_needed(&mut BoardFlash(board), pend);
         }
 
-        self.update_mute(now_ms, fpga, board);
+        self.update_mute(board.millis(), fpga, board);
         board.feed_watchdog();
     }
 
@@ -1978,6 +2005,8 @@ impl S32App {
             self.unmute_since = Some(now_ms);
         }
 
+        // A converter restart may have taken place since the first sample.
+        let switch_muted = switch_muted || board.mute_switch_active();
         let stable_ok = !switch_muted && pll_locked && !pll_unlock_sticky && !ring_clearing && !trial_attach && primary_ready;
         let target = if stable_ok {
             let since = *self.unmute_since.get_or_insert(now_ms);
