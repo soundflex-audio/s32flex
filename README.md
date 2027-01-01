@@ -1,12 +1,12 @@
 # S32flex
 
-Open-source SoundGrid FPGA and MCU firmware for the Behringer S32 and Midas DL32 stageboxes. Run SoundGrid, AES67 and AES50 on the same device!
+Open-source FPGA and MCU firmware for the Behringer S32 and Midas DL32 stageboxes.
 
-## Important: Under Development
+## Development status
 
-This dev branch contains **untested, in-development code** designed to support three protocols (SG, AES67, and AES50) running on the same firmware.
-
-The code in the `main` branch has undergone at least 3 days of stability and field testing on actual hardware, but it supports only the SG protocol.
+The `dev` branch supports SoundGrid, AES67 and AES50 in one firmware pair.
+It is under development. Use matching MCU and FPGA images from the same
+build. The `main` branch supports SoundGrid only.
 
 ## Hardware
 
@@ -28,6 +28,45 @@ Verified on the hardware revision equipped with Lattice ECP5 `LFE5U-25F`, GigaDe
 | USB | ✅ | Bootloader, CDC console | Bootloader, CDC console |
 | MIDI IN / OUT | ❌ | - | - |
 | 44.1 / 88.2 / 96 kHz | ✅ | SG 44.1 / 48 / 88.2 / 96 kHz | 48 kHz only |
+
+## Ethernet and routing
+
+Start with one Ethernet cable and the default `auto` port policy. Each port
+is 100BASE-TX. For two connections to the same managed switch, use one
+dynamic LACP group with both members on the same audio VLAN. Check that
+both members are selected and forwarding. The console command `w` shows
+the current role, including `probing`, `standby` or `lacp`.
+
+- Yellow indicates Ethernet link or activity. During automatic standby a
+  steady red secondary LED can indicate that the port is held in reserve.
+  Red can also indicate a fault. An active, locked AES50 link shows green.
+- Link-up can precede forwarding. Wait for the replacement link to forward
+  traffic before removing the other cable. On managed switches, check
+  spanning tree on the logical aggregate as well as member selection.
+  Only use an edge port for an endpoint that cannot bridge the network.
+- For management, DHCP requests advertise `S32flex-XXXXXX` using the last
+  three bytes of the main MAC in uppercase hex. Secondary probe traffic
+  omits the hostname. If DHCP is unavailable, check `w` for a link-local
+  address. A subsequent offer alone does not replace a bound AutoIP address.
+
+### SoundGrid bandwidth
+
+Each transmitted sample occupies four bytes. At 96 kHz, 32 channels use
+98.304 Mb/s before framing. Use two active links for this load. The device
+places whole streams on ports. The switch independently selects the link
+for traffic arriving at the stagebox.
+
+The scheduler allows up to eight transmit streams and budgets 85 Mb/s per
+port, with additional reservations for control traffic on the primary
+port, AES67 and bridging. At 8, 16 and 32 frames per packet, the maximum
+channel counts per stream are 40, 22 and 11 respectively. Clock streams
+and additional destinations also consume capacity. A route that fits on
+two ports may exceed the capacity of one after a failure.
+
+If a patch is silent, check `s` for a nonzero `rej` and verify reception at
+the destination. A controller can list a configured route with zero errors
+even when the transmitter has no room for that stream. Reduce the number
+of destinations or channels, or restore both aggregate members.
 
 ## Layout
 
@@ -69,7 +108,18 @@ keep the previous addresses 0x0803F000 and 0x0803F800. Unrecognized density
 disables configuration reads and writes. The smaller layout still needs
 hardware validation on the corresponding board revision.
 
-## Bench diagnostics
+## Console diagnostics
+
+The USB CDC console accepts single characters. Use `w` for the active
+port role and management address, and `s` for control-plane statistics.
+In `s`, `rej` counts streams excluded from the current transmit plan and
+`drop` counts failed control transmissions. These differ from the FPGA
+packet counters below. Use `d` for an extended diagnostic report when
+idle. It runs in steps and a mute request can interrupt the report.
+Wait for completion before sending another command. Prefer `Q` for routine
+monitoring during audio.
+
+### Counter snapshots
 
 Send a single lowercase `q` to the console (38400 8N1 or USB CDC).
 Wait for the newline before sending another command. The firmware samples
@@ -108,7 +158,11 @@ interrupts the wait. Button presses and fault handling bypass the fade.
 
 ## Flashing
 
-Use [s32flasher](https://github.com/soundflex-audio/s32flasher) to flash it in your chromium/Edge browser. Both official Behringer/Midas firmware and s32flex firmware is needed.
+Disconnect or mute downstream amplification before updating. Use
+[s32flasher](https://github.com/soundflex-audio/s32flasher) in Chromium or
+Edge with the original firmware for your model and a matching S32flex
+firmware pair. Verify clock lock, routing, preamp gain and phantom power
+before reconnecting amplification.
 
 ## Firmware Assets
 
