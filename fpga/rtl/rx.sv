@@ -201,7 +201,8 @@ module receiver(
  input [31:0] now,
  input [31:0] active_token,
  input active_bank,
- input swap_pulse,
+ input swap_pulse, sample_tick, armed, immediate,
+ input [31:0] cutover, next_token,
  input [47:0] mac,
  input [1:0] primary_proto,
  input ip_ctrl_rx_en,
@@ -533,7 +534,28 @@ module receiver(
   : {frame_bank, scan, look_ch[5:2]};
 
  assign play_float   = word_buf;
- assign rx_bank_busy = (state == MATCH || state == SEEK || state == AUDIO) && !copy && !is_aes67 && (frame_bank != active_bank);
+ // Keep the retired descriptors until even the longest legal playout
+ // delay has elapsed. Select once by packet start, never mid-packet.
+ reg [7:0] retire_left = 0;
+ reg [31:0] retired_token = 0, retired_st = 0;
+ wire retiring = (retire_left != 0);
+ always @(posedge clk) begin
+  if (ring_clearing || primary_proto != 0 || immediate || cfg_wr)
+   retire_left <= 0;
+  else if (sample_tick) begin
+   if (armed && $signed(now - cutover) >= 0) begin
+    retired_token <= active_token;
+    retired_st <= cutover;
+    retire_left <= (active_token != next_token && active_token != 0) ? 8'hff : 0;
+   end else if (retiring) retire_left <= retire_left - 1'b1;
+  end
+ end
+ wire pre_arm = armed && (active_token != next_token);
+ wire use_shadow = pre_arm ? ($signed(st - cutover) >= 0) :
+                   retiring && ($signed(st - retired_st) < 0);
+ wire token_ok = use_shadow ? (session == (pre_arm ? next_token : retired_token))
+                            : (session == active_token);
+ assign rx_bank_busy = retiring || ((state == MATCH || state == SEEK || state == AUDIO) && !copy && !is_aes67 && (frame_bank != active_bank));
 
  // L2/IPv4 classification
  wire dst_mac_m  = (|mac) && (dst == mac);
@@ -785,10 +807,10 @@ module receiver(
    CLASSIFY: begin
     scan       <= 0;
     a67_sub    <= 4'd0;
-    frame_bank <= active_bank;
+    frame_bank <= active_bank ^ (sg_audio && use_shadow);
     if (sg_audio) begin
      if (primary_proto == 2'd0 && !port_sg_masked && !ring_clearing &&
-         dst_mac_m && (session == active_token) && (service == 16'h1001)) begin
+         dst_mac_m && token_ok && (service == 16'h1001)) begin
       state <= MATCH;
      end else begin
       state <= REJECT;
@@ -825,7 +847,7 @@ module receiver(
       copy     <= 1'b0;
       is_aes67 <= 1'b0;
       si       <= 0;
-      if (!fill_valid || scan == fill_stream) begin
+      if (frame_bank == active_bank && !swap_pulse && (!fill_valid || scan == fill_stream)) begin
        fill_valid  <= 1'b1;
        fill_stream <= scan;
        fill_err    <= calc_ahead[15:0];

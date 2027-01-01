@@ -604,6 +604,17 @@ impl Board for S32Board {
         iwdg_feed();
     }
 
+    fn wait_for_fade(&mut self) {
+        // 128 samples at 44.1 kHz plus synchronizer margin. Never wait on the audio clock.
+        let ms = millis();
+        let start = r32(DWT_CYCCNT);
+        while r32(DWT_CYCCNT).wrapping_sub(start) < 72_000 * 3
+            && millis().wrapping_sub(ms) < 4
+            && !mute_pending()
+            && !mute_button_down()
+        {}
+    }
+
     fn mute_switch_active(&mut self) -> bool {
         MUTE_PENDING.swap(false, Ordering::Relaxed) || mute_button_down()
     }

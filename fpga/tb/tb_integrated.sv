@@ -852,6 +852,23 @@ module tb_integrated;
   check(meters[45] > 32'd0, "Output meter[45] (cross-word ch_map[5]=3) non-zero");
   $display("PASS [8] ACT_ST swap, non-contiguous ch_map (incl. 0xFF & cross-word), +6dB Q4.20 gain, 68-slot burst meters verified");
 
+  check(dut.rx.retiring && dut.rx_bank_busy, "retired descriptors protected");
+  @(negedge dut.clk);
+  force dut.rx.retired_st = 32'h00000004;
+  force dut.rx.st = 32'hfffffffc;
+  force dut.rx.session = 32'hcafebabe;
+  #1; check(dut.rx.token_ok && dut.rx.use_shadow, "late old packet across wrap");
+  force dut.rx.st = 32'h00000004;
+  #1; check(!dut.rx.token_ok, "old token rejected at cutover");
+  force dut.rx.session = 32'hdeadbeef;
+  #1; check(dut.rx.token_ok && !dut.rx.use_shadow, "new token at cutover");
+  release dut.rx.session; release dut.rx.st; release dut.rx.retired_st;
+  spi_w32(REG_TRI_CTRL, 32'd1 << 22);
+  #3000000;
+  check(dut.audio.fade[0] == 0, "planned fade reaches zero");
+  spi_w32(REG_TRI_CTRL, 0);
+  #2600000;
+  check(!dut.rx.retiring && dut.audio.fade[0] > 0, "retired bank released and gain recovering");
   // TEST 9: AES3_A_TXP biphase-mark decoded Channel Status Byte 0 == 0x91 (Pro, PCM, No Emphasis, 48 kHz).
   check(aes_cs_done && aes_cs_byte0 == 8'h91, "AES3_A_TXP BMC-decoded Channel Status Byte 0 == 0x91");
   $display("PASS [9] AES3_A_TXP BMC-decoded Channel Status Byte 0 == 0x%02x verified", aes_cs_byte0);

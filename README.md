@@ -69,6 +69,34 @@ keep the previous addresses 0x0803F000 and 0x0803F800. Unrecognized density
 disables configuration reads and writes. The smaller layout still needs
 hardware validation on the corresponding board revision.
 
+## Bench diagnostics
+
+Send a single lowercase `q` to the console (38400 8N1 or USB CDC).
+Wait for the newline before sending another command. The firmware samples
+the counters on request and sends at most one byte per main loop iteration.
+The twelve hexadecimal words, in order, are
+
+1. Reset status register at application entry (before clearing reset flags)
+2. Untouched stack paint in bytes (approximate minimum spare stack)
+3. Longest main loop in CPU cycles since startup (divide by 72 for microseconds)
+4. Sample clock stalls since startup
+5. Sample timestamp
+6. Active SoundGrid token
+7. Accepted RX packets
+8. Rejected RX packets
+9. Playback misses
+10. Lost TX packets on A
+11. Lost TX packets on B
+12. Dropped control packets
+
+Compare counter deltas across a run. A stopped sample timestamp on two
+consecutive 50 ms checks forces mute even if PLL lock remains asserted.
+Recovery requires converter initialization and the usual 500 ms stable period.
+
+With matching FPGA firmware, planned rate, primary protocol and clock mode
+changes request a 128-sample output fade via TRI_CTRL bit 22. MUTE ALL
+interrupts the wait. Button presses and fault handling bypass the fade.
+
 ## Flashing
 
 Use [s32flasher](https://github.com/soundflex-audio/s32flasher) to flash it in your chromium/Edge browser. Both official Behringer/Midas firmware and s32flex firmware is needed.

@@ -137,6 +137,7 @@ pub const TRI_A50B_PROBE_CLK_EN: u32 = 1 << 15;
 pub const TRI_A50_PROBE_PAIR: u32 = 1 << 16;
 pub const TRI_SG_RX_MASK_A: u32 = 1 << 17;
 pub const TRI_SG_RX_MASK_B: u32 = 1 << 18;
+pub const TRI_FADE_OUT: u32 = 1 << 22;
 pub const TRI_IN_MUTE: u32 = 1 << 19;
 pub const TRI_RATE_DBL: u32 = 1 << 20;
 pub const TRI_RATE_44K1: u32 = 1 << 21;
