@@ -33,7 +33,7 @@ Verified on the hardware revision equipped with Lattice ECP5 `LFE5U-25F`, GigaDe
 the S32 sent all 32 inputs to a computer, duplicated 15 of them to a second device
 and received 28 channels from that device. TX and RX count network channels.
 
-<sub>Under development. Use MCU and FPGA images from the same build. The <code>main</code> branch supports SoundGrid only.</sub>
+<sub>Under development. Use MCU and FPGA images from the same build.</sub>
 
 ## Ethernet and routing
 
