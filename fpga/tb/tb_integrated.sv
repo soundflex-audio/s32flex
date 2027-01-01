@@ -869,6 +869,36 @@ module tb_integrated;
   spi_w32(REG_TRI_CTRL, 0);
   #2600000;
   check(!dut.rx.retiring && dut.audio.fade[0] > 0, "retired bank released and gain recovering");
+  check(dut.sg_playing, "active SG descriptor expects audio");
+  begin : rx_diagnostics
+   reg [31:0] n0, n1;
+   spi_r32(REG_CNT_MISSES, n0);
+   force dut.sg_playing = 1'b0;
+   #500;
+   force dut.audio.play_ok = 1'b0;
+   #60000;
+   spi_r32(REG_CNT_MISSES, n1);
+   check(n1 == n0, "intentional stop excluded from misses");
+   release dut.audio.play_ok;
+   release dut.sg_playing;
+   #80000;
+   force dut.rx.token_ok = 0;
+   #350000;
+   release dut.rx.token_ok;
+   spi_r32(REG_SG_TOKEN_REJ,n1);
+   check(n1 != 0, "token reject counter");
+   spi_r32(REG_CNT_MISSES,n1);
+   check(n1 > n0, "unplanned loss still counted");
+   force dut.rx.sg_win_ok = 0;
+   force dut.rx.calc_ahead = -32'sd30;
+   #350000;
+   force dut.rx.calc_ahead = 32'd256;
+   #350000;
+   release dut.rx.calc_ahead;
+   release dut.rx.sg_win_ok;
+   spi_r32(REG_SG_WINDOW,n1);
+   check(n1[31:16] != 0 && n1[15:0] != 0, "late and early counters");
+  end
   // TEST 9: AES3_A_TXP biphase-mark decoded Channel Status Byte 0 == 0x91 (Pro, PCM, No Emphasis, 48 kHz).
   check(aes_cs_done && aes_cs_byte0 == 8'h91, "AES3_A_TXP BMC-decoded Channel Status Byte 0 == 0x91");
   $display("PASS [9] AES3_A_TXP BMC-decoded Channel Status Byte 0 == 0x%02x verified", aes_cs_byte0);

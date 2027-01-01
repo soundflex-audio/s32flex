@@ -122,7 +122,7 @@ module engine(
  input active,
  input play_is_pcm,
  input is_aes50,
- input fade_out, dig_mute,
+ input expect_play, fade_out, dig_mute,
  input in_mute,
  input [31:0] play_float,
  input play_ok,
@@ -183,7 +183,7 @@ module engine(
  end
 
  (* async_reg="true" *) reg [2:0] gs = 0, ss = 0, ab0 = 0, ab1 = 0;
- (* async_reg="true" *) reg [1:0] fade_s = 0, mute_s = 0, in_mute_s = 0, pcm_s = 0;
+ (* async_reg="true" *) reg [1:0] expected_s = 0, fade_s = 0, mute_s = 0, in_mute_s = 0, pcm_s = 0;
  reg window = 0, warmed = 0;
  reg pend_b0 = 0, pend_b1 = 0;
  reg commit_b0 = 0, commit_b1 = 0;
@@ -292,6 +292,7 @@ module engine(
   ss        <= {ss[1:0], snap_req};
   ab0       <= {ab0[1:0], arm_b0_req};
   ab1       <= {ab1[1:0], arm_b1_req};
+  expected_s <= {expected_s[0], expect_play};
   fade_s    <= {fade_s[0], fade_out};
   mute_s    <= {mute_s[0], dig_mute};
   in_mute_s <= {in_mute_s[0], in_mute};
@@ -349,7 +350,7 @@ module engine(
 
   if (eng_en && slot == 3'd1 && id >= 6'd32 && (is_aes50 || id < 6'd60)) begin
    fade[ch] <= scale;
-   if (!mute_aud && !play_ok && fade[ch] != 9'd0) misses <= misses + 32'd1;
+   if (expected_s[1] && !mute_aud && !play_ok && fade[ch] != 9'd0) misses <= misses + 32'd1;
   end
 
   if (slot == 3'd7) begin

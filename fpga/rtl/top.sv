@@ -282,6 +282,8 @@ module top(
  wire [3:0] a67_rx_raddr = rd_addr[3:0] - 4'd8;
  wire [31:0] a67_rx_rdata;
 
+ wire [31:0] sg_window, token_rej;
+ wire sg_playing;
  receiver rx(
   clk, port_a_eth_rx_en, port_b_eth_rx_en, flush_a, flush_b, ra, rb, gray64, now,
   active_token, active_bank, swap_pulse, tick, act_armed, act_now, act_st, shadow_token, mac,
@@ -291,7 +293,7 @@ module top(
   aes67_rx_pt, a67_rx_wr, a67_rx_waddr, wd, a67_rx_raddr, a67_rx_rdata,
   rx_write_play, rx_play_at, rx_dest, rx_incoming,
   fill_valid, fill_err,
-  bad_a, bad_b, drop_a, drop_b, rejected, accepted, aes67_rx_pkts, aes67_rx_drop,
+  bad_a, bad_b, drop_a, drop_b, rejected, sg_window, token_rej, sg_playing, accepted, aes67_rx_pkts, aes67_rx_drop,
   wr && (wr_addr == REG_RX_CTRL), rd_addr[10:0], ctrl_rx_byte,
   rx_ctrl_status, rx_ts_lo, rx_ts_hi, ctrl_drops,
   dup_bcast_alert, probe_echo_lock, eth_seen_a, eth_seen_b, a50_cand_a, a50_cand_b,
@@ -392,7 +394,7 @@ module top(
 
  engine audio(
   PLL_OUT, clk, phase, dbl_aud, {AD_DATA3, AD_DATA2, AD_DATA1, AD_DATA0}, phys_sample, enable[1],
-  (primary_proto != 2'd0), is_aes50, fade_out, dig_mute, in_mute,
+  (primary_proto != 2'd0), is_aes50, sg_playing || (primary_proto != 0), fade_out, dig_mute, in_mute,
   played[31:0], play_valid && enable[1],
   greq, gain_staged, gain_index, goal, delta,
   arm_b0_req, exec_t0, arm_b1_req, exec_t1,
@@ -724,7 +726,7 @@ module top(
   (rd_addr[14:7] == 8'h04 || rd_addr[14:11] == 4'd1 || a67_rd_hit ||
    (rd_addr[14:4] == 11'h005 && !rd_addr[3])) ? 2'd3 :
   (rd_addr[14:4] == 11'h004 && rd_addr[3:0] != 4'h9) ? 2'd2 :
-  ((rd_addr >= REG_CNT_BAD_A && rd_addr <= REG_CNT_MISSES) || rd_addr == REG_SW_BCAST_DROP) ? 2'd1 :
+  ((rd_addr >= REG_CNT_BAD_A && rd_addr <= REG_SG_TOKEN_REJ) || rd_addr == REG_SW_BCAST_DROP) ? 2'd1 :
   2'd0;
 
  always @(posedge clk) begin
@@ -882,6 +884,8 @@ module top(
    4'h1: rd_g1 <= lost_b;
    4'h2: rd_g1 <= ctrl_drops;
    4'h3: rd_g1 <= miss_snap;
+   4'h4: rd_g1 <= sg_window;
+   4'h5: rd_g1 <= token_rej;
    4'h9: rd_g1 <= sw_bcast_drops;
    default: rd_g1 <= 32'd0;
   endcase

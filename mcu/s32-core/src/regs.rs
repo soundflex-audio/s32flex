@@ -40,6 +40,8 @@ pub const REG_CNT_TX_LOST_A: u16 = 0x0020;
 pub const REG_CNT_TX_LOST_B: u16 = 0x0021;
 pub const REG_CNT_CTRL_DROP: u16 = 0x0022;
 pub const REG_CNT_MISSES: u16 = 0x0023;
+pub const REG_SG_WINDOW: u16 = 0x0024;
+pub const REG_SG_TOKEN_REJ: u16 = 0x0025;
 
 // Tri-protocol, Smart Dual-Port, AES50 and AES67 registers (0x0040..0x0063)
 pub const REG_TRI_CTRL: u16 = 0x0040;

@@ -19,7 +19,7 @@ use s32_core::regs::{
     REG_ACTIVE_TOKEN, REG_ACT_CTRL, REG_CAP_ID, REG_CNT_BAD_A, REG_CNT_BAD_B, REG_CNT_CTRL_DROP,
     REG_CNT_MISSES, REG_CNT_RX_ACC, REG_CNT_RX_REJ, REG_CNT_TX_LOST_A, REG_CNT_TX_LOST_B,
     REG_CTRL, REG_ID, REG_RX_FILL, REG_SHADOW_TOKEN, REG_SMART_BCAST, REG_SMART_STAT, REG_ST_NOW,
-    REG_TRI_CTRL,
+    REG_TRI_CTRL, REG_SG_WINDOW, REG_SG_TOKEN_REJ,
 };
 use soundflex_protocol::eth::Mac;
 
@@ -109,7 +109,7 @@ fn run(
     mut last_mute_btn: bool,
     reset: u32,
 ) -> ! {
-    let mut diag = QuickDiag { words: [0; 12], pos: 0, peak: 0 };
+    let mut diag = QuickDiag { words: [0; 14], count: 12, pos: 0, peak: 0 };
     diag.words[0] = reset;
     let mut last_cycle = regs::r32(regs::DWT_CYCCNT);
     let mut last_led_ms = board::millis().wrapping_sub(30);
@@ -133,7 +133,8 @@ fn run(
 }
 
 struct QuickDiag {
-    words: [u32; 12],
+    words: [u32; 14],
+    count: usize,
     pos: usize,
     peak: u32,
 }
@@ -169,7 +170,7 @@ fn console_poll(app: &mut S32App, fpga: &mut RegFpga<spi::CompactSpi>, b: &mut b
     if diag.pos != 0 {
         if regs::r16(regs::USART1_SR) & 0x80 != 0 && !board::mute_pending() {
             let i = diag.pos - 1;
-            let last = i == diag.words.len() * 9 - 1;
+            let last = i == diag.count * 9 - 1;
             let c = if last { b'\n' } else if i % 9 == 8 { b' ' } else {
                 let nibble = (diag.words[i / 9] >> (4 * (7 - i % 9))) & 15;
                 b"0123456789abcdef"[nibble as usize]
@@ -180,12 +181,14 @@ fn console_poll(app: &mut S32App, fpga: &mut RegFpga<spi::CompactSpi>, b: &mut b
         return;
     }
     match board::con_getc() {
-        Some(b'q') => {
+        Some(cmd @ (b'q' | b'Q')) => {
+            diag.count = if cmd == b'Q' { 14 } else { 12 };
             diag.words[1] = stack_free();
             diag.words[2] = diag.peak;
             diag.words[3] = app.clock_stalls;
             for (i, reg) in [REG_ST_NOW, REG_ACTIVE_TOKEN, REG_CNT_RX_ACC, REG_CNT_RX_REJ,
-                REG_CNT_MISSES, REG_CNT_TX_LOST_A, REG_CNT_TX_LOST_B, REG_CNT_CTRL_DROP].iter().enumerate() {
+                REG_CNT_MISSES, REG_CNT_TX_LOST_A, REG_CNT_TX_LOST_B, REG_CNT_CTRL_DROP,
+                REG_SG_WINDOW, REG_SG_TOKEN_REJ][..diag.count - 4].iter().enumerate() {
                 diag.words[4 + i] = fpga.bus.read32(*reg);
             }
             diag.pos = 1;
