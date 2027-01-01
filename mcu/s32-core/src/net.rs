@@ -5,8 +5,9 @@ use crate::config::{Aes67RxSlotConfig, Aes67TxConfig, IpConfig, IpMode};
 use crate::fpga::{FpgaPort, Port, TxSubmit, MAX_FRAME};
 use crate::ptp::{PTP_EVENT_PORT, PTP_GENERAL_PORT, PTP_MCAST_IP};
 use crate::smart_port::{
-    encode_arp_probe, encode_dhcp_discover, ipv4_header_checksum, DhcpOfferInfo, EffectivePortRole,
-    ETHERTYPE_ARP, ETHERTYPE_IPV4,
+    encode_arp_probe, encode_dhcp_discover_with_hostname, ipv4_header_checksum, slave_mac,
+    write_dhcp_hostname_opt, DhcpOfferInfo, EffectivePortRole, DHCP_OPT12_LEN, ETHERTYPE_ARP,
+    ETHERTYPE_IPV4,
 };
 
 pub const SAP_MCAST_IP: [u8; 4] = [239, 255, 255, 255];
@@ -32,7 +33,7 @@ pub enum IpSource {
 enum DhcpState {
     Static,
     Discovering { started_ms: u32, retries: u8 },
-    Selecting { started_ms: u32, retries: u8 },
+    Selecting { started_ms: u32, retries: u8, keep_autoip: bool },
     Bound,
     Renewing { last_tx_ms: u32 },
     Rebinding { last_tx_ms: u32 },
@@ -164,7 +165,7 @@ impl NetStack {
                 self.dhcp_server = [0; 4];
                 self.dhcp_server_mac = [0; 6];
                 self.dhcp_offered = [0; 4];
-                self.dhcp_xid = self.dhcp_xid.wrapping_add(1);
+                self.next_dhcp_xid();
                 self.dhcp = DhcpState::Discovering {
                     started_ms: now_ms,
                     retries: 0,
@@ -224,16 +225,48 @@ impl NetStack {
         }
     }
 
+    fn next_dhcp_xid(&mut self) -> u32 {
+        self.dhcp_xid = self.dhcp_xid.wrapping_add(1);
+        if self.dhcp_xid == 0 {
+            self.dhcp_xid = 1;
+        }
+        self.dhcp_xid
+    }
+
+    fn abandon_offer_keep_autoip(&mut self) {
+        self.dhcp_server = [0; 4];
+        self.dhcp_server_mac = [0; 6];
+        self.dhcp_offered = [0; 4];
+        self.next_dhcp_xid();
+        self.dhcp = DhcpState::AutoIpBound;
+    }
+
     fn restart_discover(&mut self, now_ms: u32) {
         self.clear_bound_ip();
         self.dhcp_server = [0; 4];
         self.dhcp_server_mac = [0; 6];
         self.dhcp_offered = [0; 4];
-        self.dhcp_xid = self.dhcp_xid.wrapping_add(1);
+        self.next_dhcp_xid();
         self.dhcp = DhcpState::Discovering {
             started_ms: now_ms,
             retries: 0,
         };
+    }
+
+    pub(crate) fn discovering_xid(&self) -> Option<u32> {
+        (self.cfg.mode == IpMode::DhcpAutoIp && matches!(self.dhcp, DhcpState::Discovering { .. }))
+            .then_some(self.dhcp_xid)
+    }
+
+    pub(crate) fn on_smart_port_discover_sent(&mut self, now_ms: u32, xid: u32) {
+        if let DhcpState::Discovering { retries, .. } = self.dhcp {
+            if self.dhcp_xid == xid && retries < DHCP_AUTOIP_FALLBACK_RETRIES {
+                self.dhcp = DhcpState::Discovering {
+                    started_ms: now_ms,
+                    retries: retries + 1,
+                };
+            }
+        }
     }
 
     fn schedule_all_igmp_reports(&mut self) {
@@ -365,21 +398,26 @@ impl NetStack {
         };
     }
 
-    /// Accept the first valid active-port `MAC_M` DHCP Offer captured by `SmartPortManager`.
+    /// Accept the first valid `MAC_M` DHCP Offer captured by `SmartPortManager`.
     pub fn on_smart_port_dhcp_offer(&mut self, now_ms: u32, offer: DhcpOfferInfo) {
-        if self.cfg.mode != IpMode::DhcpAutoIp {
+        if self.cfg.mode != IpMode::DhcpAutoIp || offer.yiaddr == [0; 4] {
             return;
         }
         if matches!(self.dhcp, DhcpState::Discovering { .. } | DhcpState::AutoIpProbe { .. } | DhcpState::AutoIpBound) {
+            let keep_autoip = matches!(self.dhcp, DhcpState::AutoIpBound)
+                && self.source == IpSource::AutoIp
+                && self.cur_ip != [0; 4];
             self.dhcp_xid = offer.xid;
             self.dhcp_offered = offer.yiaddr;
             self.dhcp_server = offer.server_ip;
+            self.dhcp_server_mac = [0; 6];
             self.dhcp_mask = offer.mask;
             self.dhcp_gw = offer.gw;
             self.lease_s = offer.lease_s.clamp(60, 2_000_000);
             self.dhcp = DhcpState::Selecting {
                 started_ms: now_ms.wrapping_sub(DHCP_RETRY_MS), // send Request immediately on next poll
                 retries: 0,
+                keep_autoip,
             };
         }
     }
@@ -462,6 +500,20 @@ impl NetStack {
         fpga: &mut F,
         tx_buf: &mut [u8; MAX_FRAME],
     ) {
+        self.poll_inner(now_ms, role, tx_cfg, gm_clock_id, false, fpga, tx_buf);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn poll_inner<F: FpgaPort>(
+        &mut self,
+        now_ms: u32,
+        role: EffectivePortRole,
+        tx_cfg: &Aes67TxConfig,
+        gm_clock_id: [u8; 8],
+        suppress_discover_tx: bool,
+        fpga: &mut F,
+        tx_buf: &mut [u8; MAX_FRAME],
+    ) {
         let port = role.primary_eth();
 
         // DHCP/AutoIP always uses MAC_M (never probe-only MAC_S).
@@ -476,8 +528,8 @@ impl NetStack {
                             probes_sent: 0,
                             last_ms: now_ms.wrapping_sub(AUTOIP_PROBE_MS),
                         };
-                    } else {
-                        let len = encode_dhcp_discover(self.mac_m, self.dhcp_xid, tx_buf);
+                    } else if !suppress_discover_tx {
+                        let len = encode_dhcp_discover_with_hostname(self.mac_m, self.dhcp_xid, true, tx_buf);
                         if send_padded(fpga, port, tx_buf, len) == TxSubmit::Sent {
                             self.dhcp = DhcpState::Discovering {
                                 started_ms: now_ms,
@@ -487,10 +539,14 @@ impl NetStack {
                     }
                 }
             }
-            DhcpState::Selecting { started_ms, retries } => {
+            DhcpState::Selecting { started_ms, retries, keep_autoip } => {
                 if now_ms.wrapping_sub(started_ms) >= DHCP_RETRY_MS {
                     if retries >= 3 {
-                        self.restart_discover(now_ms);
+                        if keep_autoip {
+                            self.abandon_offer_keep_autoip();
+                        } else {
+                            self.restart_discover(now_ms);
+                        }
                     } else {
                         let len = encode_dhcp_request(
                             self.mac_m,
@@ -503,6 +559,7 @@ impl NetStack {
                             self.dhcp = DhcpState::Selecting {
                                 started_ms: now_ms,
                                 retries: retries + 1,
+                                keep_autoip,
                             };
                         }
                     }
@@ -516,7 +573,7 @@ impl NetStack {
                 if elapsed >= lease_ms {
                     self.restart_discover(now_ms);
                 } else if elapsed >= t2_ms {
-                    self.dhcp_xid = self.dhcp_xid.wrapping_add(1);
+                    self.next_dhcp_xid();
                     let len = encode_dhcp_renew_request(
                         self.mac_m,
                         [0xFF; 6],
@@ -532,7 +589,7 @@ impl NetStack {
                     };
                     self.dhcp = DhcpState::Rebinding { last_tx_ms: sent_ms };
                 } else if elapsed >= t1_ms {
-                    self.dhcp_xid = self.dhcp_xid.wrapping_add(1);
+                    self.next_dhcp_xid();
                     let (dst_mac, dst_ip, out_port) = self.renew_target(role, port);
                     let len = encode_dhcp_renew_request(
                         self.mac_m,
@@ -557,7 +614,7 @@ impl NetStack {
                 if elapsed >= lease_ms {
                     self.restart_discover(now_ms);
                 } else if elapsed >= t2_ms {
-                    self.dhcp_xid = self.dhcp_xid.wrapping_add(1);
+                    self.next_dhcp_xid();
                     let len = encode_dhcp_renew_request(
                         self.mac_m,
                         [0xFF; 6],
@@ -714,11 +771,12 @@ impl NetStack {
         tpa.copy_from_slice(&frame[38..42]);
 
         self.record_arp(spa, sha, rx_port, now_ms);
+        let is_self = sha == self.mac_m || sha == slave_mac(self.mac_m);
 
         // AutoIP conflict check (RFC 3927).
-        if sha != self.mac_m {
-            if let DhcpState::AutoIpProbe { cand_ip, .. } = self.dhcp {
-                if spa == cand_ip || tpa == cand_ip {
+        if !is_self {
+            match self.dhcp {
+                DhcpState::AutoIpProbe { cand_ip, .. } if spa == cand_ip || tpa == cand_ip => {
                     let next = self.next_autoip();
                     self.dhcp = DhcpState::AutoIpProbe {
                         cand_ip: next,
@@ -727,10 +785,34 @@ impl NetStack {
                     };
                     return;
                 }
+                DhcpState::AutoIpBound
+                    if self.source == IpSource::AutoIp && self.cur_ip != [0; 4] && spa == self.cur_ip =>
+                {
+                    self.clear_bound_ip();
+                    let next = self.next_autoip();
+                    self.dhcp = DhcpState::AutoIpProbe {
+                        cand_ip: next,
+                        probes_sent: 0,
+                        last_ms: now_ms,
+                    };
+                    return;
+                }
+                DhcpState::Selecting { started_ms, retries, keep_autoip: true }
+                    if self.source == IpSource::AutoIp && self.cur_ip != [0; 4] && spa == self.cur_ip =>
+                {
+                    self.clear_bound_ip();
+                    self.dhcp = DhcpState::Selecting {
+                        started_ms,
+                        retries,
+                        keep_autoip: false,
+                    };
+                    return;
+                }
+                _ => {}
             }
         }
 
-        if oper == 1 && self.cur_ip != [0; 4] && tpa == self.cur_ip {
+        if !is_self && oper == 1 && self.cur_ip != [0; 4] && tpa == self.cur_ip {
             let mut reply = [0u8; 60];
             reply[0..6].copy_from_slice(&sha);
             reply[6..12].copy_from_slice(&self.mac_m);
@@ -834,10 +916,15 @@ impl NetStack {
                 let payload_off = l4_off + 8;
                 let payload_len = udp_len - 8;
                 if dst_port == 68 {
+                    let mut dst_mac = [0u8; 6];
+                    dst_mac.copy_from_slice(&frame[0..6]);
                     self.handle_dhcp_reply(
                         now_ms,
+                        rx_port,
+                        dst_mac,
                         src_mac,
                         src_ip,
+                        role,
                         &frame[payload_off..payload_off + payload_len],
                     );
                     NetRxEvent::Handled
@@ -886,8 +973,24 @@ impl NetStack {
         ([0xFF; 6], [255, 255, 255, 255], default_port)
     }
 
-    fn handle_dhcp_reply(&mut self, now_ms: u32, src_mac: [u8; 6], ip_src: [u8; 4], bootp: &[u8]) {
+    #[allow(clippy::too_many_arguments)]
+    fn handle_dhcp_reply(
+        &mut self,
+        now_ms: u32,
+        rx_port: Port,
+        dst_mac: [u8; 6],
+        src_mac: [u8; 6],
+        ip_src: [u8; 4],
+        role: EffectivePortRole,
+        bootp: &[u8],
+    ) {
         if self.cfg.mode != IpMode::DhcpAutoIp || bootp.len() < 244 || bootp[0] != 2 {
+            return;
+        }
+        if rx_port != role.primary_eth() && !role.is_dual_lag() {
+            return;
+        }
+        if dst_mac != self.mac_m && dst_mac != [0xFF; 6] {
             return;
         }
         if bootp[236..240] != [99, 130, 83, 99] || bootp[28..34] != self.mac_m {
@@ -948,6 +1051,7 @@ impl NetStack {
                 self.dhcp = DhcpState::Selecting {
                     started_ms: now_ms.wrapping_sub(DHCP_RETRY_MS),
                     retries: 0,
+                    keep_autoip: false,
                 };
             }
             (
@@ -965,8 +1069,13 @@ impl NetStack {
                 self.set_bound_ip(yiaddr, mask, gw, IpSource::Dhcp);
                 self.dhcp = DhcpState::Bound;
             }
+            (DhcpState::Selecting { keep_autoip: true, .. }, 6) => {
+                self.abandon_offer_keep_autoip();
+            }
             (
-                DhcpState::Selecting { .. } | DhcpState::Renewing { .. } | DhcpState::Rebinding { .. },
+                DhcpState::Selecting { keep_autoip: false, .. }
+                | DhcpState::Renewing { .. }
+                | DhcpState::Rebinding { .. },
                 6,
             ) => {
                 self.restart_discover(now_ms);
@@ -1044,10 +1153,13 @@ pub fn encode_dhcp_request(
     server_ip: [u8; 4],
     out: &mut [u8],
 ) -> usize {
-    const BOOTP_LEN: usize = 240 + 24;
+    const BOOTP_LEN: usize = 240 + 24 + DHCP_OPT12_LEN;
     const UDP_LEN: usize = 8 + BOOTP_LEN;
     const IP_LEN: usize = 20 + UDP_LEN;
     const TOTAL: usize = 14 + IP_LEN;
+    if out.len() < TOTAL {
+        return 0;
+    }
 
     out[..TOTAL].fill(0);
     out[0..6].fill(0xFF);
@@ -1082,6 +1194,7 @@ pub fn encode_dhcp_request(
         b[p + 2..p + 6].copy_from_slice(&server_ip);
         p += 6;
     }
+    p = write_dhcp_hostname_opt(b, p, src_mac);
     b[p] = 255;
     TOTAL
 }
@@ -1096,10 +1209,13 @@ pub fn encode_dhcp_renew_request(
     xid: u32,
     out: &mut [u8],
 ) -> usize {
-    const BOOTP_LEN: usize = 240 + 8;
+    const BOOTP_LEN: usize = 240 + 8 + DHCP_OPT12_LEN;
     const UDP_LEN: usize = 8 + BOOTP_LEN;
     const IP_LEN: usize = 20 + UDP_LEN;
     const TOTAL: usize = 14 + IP_LEN;
+    if out.len() < TOTAL {
+        return 0;
+    }
 
     out[..TOTAL].fill(0);
     out[0..6].copy_from_slice(&dst_mac);
@@ -1126,7 +1242,8 @@ pub fn encode_dhcp_renew_request(
     b[28..34].copy_from_slice(&src_mac);
     b[236..240].copy_from_slice(&[99, 130, 83, 99]);
     b[240..243].copy_from_slice(&[53, 1, 3]); // DHCPREQUEST
-    b[243] = 255;
+    let p = write_dhcp_hostname_opt(b, 243, src_mac);
+    b[p] = 255;
     TOTAL
 }
 

@@ -1220,11 +1220,22 @@ impl S32App {
                 smart_bcast: fpga.read_smart_bcast(),
                 ctrl_drops: fpga.ctrl_drop_count(),
             };
+            let net_disc_xid = self.net.discovering_xid();
+            self.smart_port.set_net_discover_xid(net_disc_xid);
+            // A staggered PHY read may have sampled both links down without
+            // a mute transition. Restore the running guard before probing.
+            if self.mute == MuteState::Running && (hw.links.a_up || hw.links.b_up) {
+                self.smart_port.mark_running();
+            }
             let dir = self.smart_port.poll(now_ms, hw);
             let new_role = self.smart_port.role();
             self.apply_port_directives(dir, fpga);
-            if self.smart_port.flush_tx(fpga, &mut self.tx_buf) {
+            let (probe_sent, sent_mac_m_xid) = self.smart_port.flush_tx_probe(fpga, &mut self.tx_buf);
+            if probe_sent {
                 self.stats.probes_sent += 1;
+            }
+            if let Some(xid) = sent_mac_m_xid {
+                self.net.on_smart_port_discover_sent(now_ms, xid);
             }
 
             if new_role != self.last_role {
@@ -1234,6 +1245,7 @@ impl S32App {
                         PortMode::Dual
                     }
                     EffectivePortRole::Single(Port::B)
+                    | EffectivePortRole::Probing { active: Port::B }
                     | EffectivePortRole::ActiveStandby { active: Port::B, .. }
                     | EffectivePortRole::Aes50 { eth_port: Port::B, .. } => PortMode::SingleB,
                     _ => PortMode::SingleA,
@@ -1250,11 +1262,13 @@ impl S32App {
             }
 
             let cfg_copy = *self.config_store.applied();
-            self.net.poll(
+            let suppress_discover = self.smart_port.holds_mac_m_discover(self.net.discovering_xid());
+            self.net.poll_inner(
                 now_ms,
                 new_role,
                 &cfg_copy.aes67_tx_cfg,
                 self.ptp.gm_clock_id(),
+                suppress_discover,
                 fpga,
                 &mut self.tx_buf,
             );

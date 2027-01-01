@@ -242,6 +242,7 @@ pub struct SmartPortManager {
     // Dual-MAC DHCP + RFC 5227 ARP Probe state
     phase: ProbePhase,
     xid_counter: u32,
+    net_discover_xid: u32,
     xid_m: u32,
     xid_s: u32,
     offer_m: Option<DhcpOfferObs>,
@@ -300,6 +301,7 @@ impl SmartPortManager {
             last_lacp_tx_ms: 0,
             phase: ProbePhase::Idle,
             xid_counter: 0x5332_1000,
+            net_discover_xid: 0,
             xid_m: 0,
             xid_s: 0,
             offer_m: None,
@@ -335,6 +337,8 @@ impl SmartPortManager {
         self.pending_lacp_promote = false;
         self.active_fixed = false;
         self.phase = ProbePhase::Idle;
+        self.xid_m = 0;
+        self.xid_s = 0;
         self.a50_probe = Aes50ProbeState::Idle;
         self.a50_probe_budget = AES50_PROBE_BUDGET_INIT;
         self.clear_tx_queue();
@@ -473,8 +477,46 @@ impl SmartPortManager {
         self.tx_len += 1;
     }
 
+    pub(crate) fn set_net_discover_xid(&mut self, xid: Option<u32>) {
+        self.net_discover_xid = xid.unwrap_or(0);
+    }
+
+    pub(crate) fn holds_mac_m_discover(&self, net_xid: Option<u32>) -> bool {
+        let Some(xid) = net_xid else {
+            return false;
+        };
+        if xid == 0
+            || self.xid_m != xid
+            || self.offer_m.is_some()
+            || !matches!(self.phase, ProbePhase::DhcpDual { .. })
+        {
+            return false;
+        }
+        if matches!(
+            self.tx_in_flight,
+            Some((ProbeTx::DhcpDiscover { use_mac_s: false, xid: tx_xid, .. }, _)) if tx_xid == xid
+        ) {
+            return true;
+        }
+        let mut i = 0;
+        while i < self.tx_len {
+            let idx = (self.tx_head + i) % TX_QUEUE_CAP;
+            if matches!(
+                self.tx_queue[idx],
+                Some(ProbeTx::DhcpDiscover { use_mac_s: false, xid: tx_xid, .. }) if tx_xid == xid
+            ) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     fn next_xid(&mut self) -> u32 {
         self.xid_counter = self.xid_counter.wrapping_add(0x9E37_79B9);
+        if self.xid_counter == 0 {
+            self.xid_counter = 1;
+        }
         self.xid_counter
     }
 
@@ -503,13 +545,55 @@ impl SmartPortManager {
         self.phase = ProbePhase::Done;
     }
 
+    fn latch_hw_breaker(&mut self, hw: PortHwState) -> bool {
+        let echo = (hw.smart_bcast & BCAST_PROBE_ECHO_LOCK) != 0;
+        let dup = (hw.smart_stat & SMART_DUP_BCAST_ALERT) != 0;
+        let flap = (hw.smart_stat & SMART_SW_FLAP_ALERT) != 0;
+        if !echo && !dup && !flap {
+            return false;
+        }
+        self.breaker_locked = true;
+        if echo {
+            self.pending_clear |= SMART_CLR_PROBE_ECHO;
+        }
+        if dup {
+            self.pending_clear |= SMART_CLR_DUP_BCAST;
+        }
+        if flap {
+            self.pending_clear |= SMART_CLR_SW_FLAP;
+        }
+        let reason = if echo {
+            StandbyReason::LoopEcho
+        } else if dup {
+            StandbyReason::DupBcast
+        } else {
+            StandbyReason::SwFlap
+        };
+        if matches!(
+            self.role,
+            EffectivePortRole::DaisyChainSwitch { .. }
+                | EffectivePortRole::Probing { .. }
+                | EffectivePortRole::StaticLag { .. }
+        ) {
+            self.lock_standby(reason);
+        }
+        true
+    }
+
     fn reset_probe_round(&mut self, now_ms: u32, ctrl_drops: u32) {
         self.offer_m = None;
         self.offer_s = None;
         self.arp_target_count = 0;
         self.pending_clear |= SMART_CLR_BCAST_TBL;
-        self.xid_m = self.next_xid();
+        self.xid_m = if self.net_discover_xid != 0 {
+            self.net_discover_xid
+        } else {
+            self.next_xid()
+        };
         self.xid_s = self.next_xid();
+        if self.xid_s == self.xid_m {
+            self.xid_s = self.next_xid();
+        }
         let active = self.active_port;
         let sec = active.other();
         self.enqueue_tx(ProbeTx::Lacpdu(Port::A));
@@ -778,35 +862,40 @@ impl SmartPortManager {
         let active = self.active_port;
         let sec = active.other();
 
+        let matches_mac_m = self.xid_m != 0
+            && xid == self.xid_m
+            && bootp[28..34] == self.mac_m
+            && (is_bcast || frame[0..6] == self.mac_m);
+        let offer_info = (matches_mac_m && yiaddr != [0; 4]).then_some(DhcpOfferInfo {
+            yiaddr,
+            server_ip,
+            mask,
+            gw,
+            lease_s,
+            xid,
+        });
         let mut offer_for_net = None;
-        if xid == self.xid_m && rx_port == active && bootp[28..34] == self.mac_m {
+        if matches_mac_m && (rx_port == active || self.role.is_dual_lag()) {
             self.add_arp_target(gw);
             self.add_arp_target(server_ip);
             self.add_arp_target(giaddr);
-            offer_for_net = Some(DhcpOfferInfo {
-                yiaddr,
-                server_ip,
-                mask,
-                gw,
-                lease_s,
-                xid,
-            });
+            offer_for_net = offer_info;
         }
 
         if self.policy != PortPolicy::AutoSafe {
             return offer_for_net;
         }
 
+        if self.latch_hw_breaker(hw) {
+            return offer_for_net;
+        }
+
         match self.phase {
             ProbePhase::DhcpDual { .. } => {
-                if (hw.smart_stat & SMART_DUP_BCAST_ALERT) != 0
-                    || (hw.smart_bcast & BCAST_PROBE_ECHO_LOCK) != 0
-                {
-                    self.breaker_locked = true;
-                    self.lock_standby(StandbyReason::DupBcast);
-                    return offer_for_net;
-                }
                 if xid == self.xid_m {
+                    if bootp[28..34] != self.mac_m || (!is_bcast && frame[0..6] != self.mac_m) {
+                        return offer_for_net;
+                    }
                     if is_bcast {
                         if let Some(prev) = self.offer_m {
                             if prev.rx_port != rx_port {
@@ -816,6 +905,12 @@ impl SmartPortManager {
                         }
                     } else if rx_port != active {
                         self.promote_inferred(EffectivePortRole::StaticLag { primary: active });
+                        if self.role.is_dual_lag() {
+                            self.add_arp_target(gw);
+                            self.add_arp_target(server_ip);
+                            self.add_arp_target(giaddr);
+                            offer_for_net = offer_info;
+                        }
                         return offer_for_net;
                     }
                     self.offer_m = Some(DhcpOfferObs {
@@ -824,6 +919,9 @@ impl SmartPortManager {
                         broadcast: is_bcast,
                     });
                 } else if xid == self.xid_s {
+                    if bootp[28..34] != self.mac_s || (!is_bcast && frame[0..6] != self.mac_s) {
+                        return offer_for_net;
+                    }
                     if is_bcast {
                         if let Some(prev) = self.offer_s {
                             if prev.rx_port != rx_port {
@@ -854,7 +952,10 @@ impl SmartPortManager {
                         self.promote_inferred(EffectivePortRole::DaisyChainSwitch { primary: active });
                     } else {
                         // Same server answered active->active and sec->sec: send fresh-XID MAC_S from active.
-                        let xid_f = self.next_xid();
+                        let mut xid_f = self.next_xid();
+                        while xid_f == self.xid_m || xid_f == self.xid_s {
+                            xid_f = self.next_xid();
+                        }
                         self.enqueue_tx(ProbeTx::DhcpDiscover {
                             port: active,
                             use_mac_s: true,
@@ -869,6 +970,9 @@ impl SmartPortManager {
                 }
             }
             ProbePhase::DhcpFollowup { xid: fxid, .. } if xid == fxid => {
+                if is_bcast || frame[0..6] != self.mac_s || bootp[28..34] != self.mac_s {
+                    return offer_for_net;
+                }
                 if rx_port == sec {
                     self.promote_inferred(EffectivePortRole::StaticLag { primary: active });
                 } else {
@@ -894,30 +998,25 @@ impl SmartPortManager {
         if oper != 2 {
             return; // only classify ARP Reply
         }
-        let is_bcast = frame[0..6] == [0xFF; 6];
-        let to_mac_s = frame[0..6] == self.mac_s || frame[32..38] == self.mac_s;
-        if !is_bcast && !to_mac_s {
+        if self.latch_hw_breaker(hw) {
+            return;
+        }
+        let to_mac_s = frame[0..6] == self.mac_s
+            && frame[32..38] == self.mac_s
+            && frame[22..28] != self.mac_m
+            && frame[22..28] != self.mac_s;
+        if !to_mac_s {
             return;
         }
         let active = self.active_port;
         let sec = active.other();
 
         match self.phase {
-            ProbePhase::ArpSec { idx, ctrl_drops_start, .. } => {
+            ProbePhase::ArpSec { idx, .. } => {
                 if idx >= self.arp_target_count || spa != self.arp_targets[idx] {
                     return;
                 }
-                if (hw.smart_stat & SMART_DUP_BCAST_ALERT) != 0 {
-                    self.breaker_locked = true;
-                    self.lock_standby(StandbyReason::PortIsolation);
-                } else if is_bcast {
-                    if hw.ctrl_drops != ctrl_drops_start && self.retry_count < 2 {
-                        self.retry_count += 1;
-                        self.start_arp_sec(now_ms, idx, hw.ctrl_drops);
-                    } else {
-                        self.promote_inferred(EffectivePortRole::StaticLag { primary: active });
-                    }
-                } else if rx_port == active {
+                if rx_port == active {
                     self.promote_inferred(EffectivePortRole::StaticLag { primary: active });
                 } else {
                     // Unicast sec->sec: pause sec MAC_S and send ARP Probe(MAC_S) from active port.
@@ -977,36 +1076,7 @@ impl SmartPortManager {
         self.links = hw.links;
         let links_changed = prev_links != hw.links;
 
-        let echo = (hw.smart_bcast & BCAST_PROBE_ECHO_LOCK) != 0;
-        let dup = (hw.smart_stat & SMART_DUP_BCAST_ALERT) != 0;
-        let flap = (hw.smart_stat & SMART_SW_FLAP_ALERT) != 0;
-        if echo || dup || flap {
-            self.breaker_locked = true;
-            if echo {
-                self.pending_clear |= SMART_CLR_PROBE_ECHO;
-            }
-            if dup {
-                self.pending_clear |= SMART_CLR_DUP_BCAST;
-            }
-            if flap {
-                self.pending_clear |= SMART_CLR_SW_FLAP;
-            }
-            let reason = if echo {
-                StandbyReason::LoopEcho
-            } else if dup {
-                StandbyReason::DupBcast
-            } else {
-                StandbyReason::SwFlap
-            };
-            if matches!(
-                self.role,
-                EffectivePortRole::DaisyChainSwitch { .. }
-                    | EffectivePortRole::Probing { .. }
-                    | EffectivePortRole::StaticLag { .. }
-            ) {
-                self.lock_standby(reason);
-            }
-        }
+        let _ = self.latch_hw_breaker(hw);
 
         if links_changed {
             if !hw.links.a_up {
@@ -1017,11 +1087,16 @@ impl SmartPortManager {
                 self.lacp_partner[1].seen = false;
                 self.pending_clear |= SMART_CLR_ETH_SEEN_B;
             }
-            if !(hw.links.a_up && hw.links.b_up) {
+            if !hw.links.a_up && !hw.links.b_up {
                 self.ever_running = false;
                 self.breaker_locked = false;
+                self.active_fixed = false;
+            }
+            if !(hw.links.a_up && hw.links.b_up) {
                 self.pending_lacp_promote = false;
                 self.phase = ProbePhase::Idle;
+                self.xid_m = 0;
+                self.xid_s = 0;
                 self.a50_probe = Aes50ProbeState::Idle;
                 self.a50_probe_budget = AES50_PROBE_BUDGET_INIT;
                 self.retry_count = 0;
@@ -1133,9 +1208,15 @@ impl SmartPortManager {
             }
         } else if !self.link_up(self.active_port) && self.link_up(self.active_port.other()) {
             self.active_port = self.active_port.other();
-            self.active_fixed = false;
+            // A returning link can be the only port with ETH_SEEN set.
+            // Keep the surviving path during playback until it too goes down.
+            self.active_fixed = self.ever_running;
         }
 
+        // Start the quiet-port timer before evaluating the newly linked port.
+        if links_changed && hw.links.a_up && hw.links.b_up {
+            self.dual_since_ms = now_ms;
+        }
         if self.poll_aes50_detect(now_ms, hw) {
             return self.build_directives(hw);
         }
@@ -1148,7 +1229,6 @@ impl SmartPortManager {
         }
 
         if links_changed {
-            self.dual_since_ms = now_ms;
             self.retry_count = 0;
             self.reset_probe_round(now_ms, hw.ctrl_drops);
         }
@@ -1179,7 +1259,10 @@ impl SmartPortManager {
                 if now_ms.wrapping_sub(started_ms) >= FOLLOWUP_TIMEOUT_MS {
                     if hw.ctrl_drops != ctrl_drops_start && self.retry_count < 2 {
                         self.retry_count += 1;
-                        let xid_f = self.next_xid();
+                        let mut xid_f = self.next_xid();
+                        while xid_f == self.xid_m || xid_f == self.xid_s {
+                            xid_f = self.next_xid();
+                        }
                         self.enqueue_tx(ProbeTx::DhcpDiscover {
                             port: self.active_port,
                             use_mac_s: true,
@@ -1397,6 +1480,14 @@ impl SmartPortManager {
             Aes50ProbeState::Idle => {}
         }
 
+        // A trial must not take over the only live Ethernet path during playback.
+        // Established AES50 links and explicit port policies are handled above.
+        if self.ever_running && !(hw.links.a_up && hw.links.b_up) {
+            if (hw.links.a_up && a50_cand[0]) || (hw.links.b_up && a50_cand[1]) {
+                self.pending_clear |= SMART_CLR_A50_CAND;
+            }
+            return false;
+        }
         // Check passive 3.072 MHz clock or 0x88DD candidate on either linked non-Ethernet port.
         for port in [Port::A, Port::B] {
             let idx = port as usize;
@@ -1499,28 +1590,50 @@ impl SmartPortManager {
 
     /// Submit at most one queued probe frame on the shared FPGA `ctrl_ram`.
     pub fn flush_tx<F: FpgaPort>(&mut self, fpga: &mut F, tx_buf: &mut [u8; MAX_FRAME]) -> bool {
+        self.flush_tx_probe(fpga, tx_buf).0
+    }
+
+    /// Like `flush_tx`, also returning the XID when a fresh `MAC_M` DHCP Discover is sent.
+    pub(crate) fn flush_tx_probe<F: FpgaPort>(
+        &mut self,
+        fpga: &mut F,
+        tx_buf: &mut [u8; MAX_FRAME],
+    ) -> (bool, Option<u32>) {
         let st = fpga.tx_status();
         if (st & TX_CTRL_STAT_SENDING) != 0 {
-            return false;
+            return (false, None);
         }
         if let Some((cmd, retries)) = self.tx_in_flight.take() {
             if (st & TX_CTRL_STAT_ABORTED) != 0 {
                 fpga.write_smart_clr(SMART_CLR_TX_ABORT);
                 if retries < 2 {
                     self.tx_in_flight = Some((cmd, retries + 1));
-                    return self.submit_probe_cmd(cmd, retries + 1, fpga, tx_buf);
+                    return (self.submit_probe_cmd(cmd, retries + 1, fpga, tx_buf), None);
                 }
             }
         }
-        if self.tx_len == 0 {
-            return false;
+        while self.tx_len > 0 {
+            let Some(cmd) = self.tx_queue[self.tx_head].take() else {
+                return (false, None);
+            };
+            self.tx_head = (self.tx_head + 1) % TX_QUEUE_CAP;
+            self.tx_len -= 1;
+            if matches!(
+                cmd,
+                ProbeTx::DhcpDiscover { use_mac_s: false, xid, .. }
+                    if xid == self.xid_m
+                        && (self.offer_m.is_some() || !matches!(self.phase, ProbePhase::DhcpDual { .. }))
+            ) {
+                continue;
+            }
+            let sent = self.submit_probe_cmd(cmd, 0, fpga, tx_buf);
+            let mac_m_xid = match cmd {
+                ProbeTx::DhcpDiscover { use_mac_s: false, xid, .. } if sent => Some(xid),
+                _ => None,
+            };
+            return (sent, mac_m_xid);
         }
-        let Some(cmd) = self.tx_queue[self.tx_head].take() else {
-            return false;
-        };
-        self.tx_head = (self.tx_head + 1) % TX_QUEUE_CAP;
-        self.tx_len -= 1;
-        self.submit_probe_cmd(cmd, 0, fpga, tx_buf)
+        (false, None)
     }
 
     fn submit_probe_cmd<F: FpgaPort>(
@@ -1534,7 +1647,7 @@ impl SmartPortManager {
             ProbeTx::Lacpdu(port) => (port, self.encode_lacpdu(port, tx_buf)),
             ProbeTx::DhcpDiscover { port, use_mac_s, xid } => {
                 let src = if use_mac_s { self.mac_s } else { self.mac_m };
-                (port, encode_dhcp_discover(src, xid, tx_buf))
+                (port, encode_dhcp_discover_with_hostname(src, xid, !use_mac_s, tx_buf))
             }
             ProbeTx::ArpProbe { port, target_ip } => {
                 (port, encode_arp_probe(self.mac_s, target_ip, tx_buf))
@@ -1637,21 +1750,57 @@ pub fn encode_arp_probe(src_mac: [u8; 6], target_ip: [u8; 4], out: &mut [u8]) ->
     60
 }
 
-/// Build a minimal DHCP Discover frame (Eth + IPv4 + UDP + BOOTP + options).
-pub fn encode_dhcp_discover(src_mac: [u8; 6], xid: u32, out: &mut [u8]) -> usize {
-    const BOOTP_LEN: usize = 240 + 16; // magic + options padded
-    const UDP_LEN: usize = 8 + BOOTP_LEN;
-    const IP_LEN: usize = 20 + UDP_LEN;
-    const TOTAL: usize = 14 + IP_LEN;
+const DHCP_HOSTNAME_PREFIX: &[u8; 8] = b"S32flex-";
+const DHCP_HOSTNAME_LEN: usize = DHCP_HOSTNAME_PREFIX.len() + 6;
+pub(crate) const DHCP_OPT12_LEN: usize = 2 + DHCP_HOSTNAME_LEN;
 
-    out[..TOTAL].fill(0);
+/// Append DHCP Option 12 (`S32flex-` + uppercase last 3 bytes of `mac_m`) at `buf[pos..]`.
+/// Caller must reserve at least `DHCP_OPT12_LEN` bytes starting at `pos`.
+pub(crate) fn write_dhcp_hostname_opt(buf: &mut [u8], pos: usize, mac_m: [u8; 6]) -> usize {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    debug_assert!(pos.saturating_add(DHCP_OPT12_LEN) <= buf.len());
+    buf[pos] = 12;
+    buf[pos + 1] = DHCP_HOSTNAME_LEN as u8;
+    let name_start = pos + 2;
+    let hex_start = name_start + DHCP_HOSTNAME_PREFIX.len();
+    buf[name_start..hex_start].copy_from_slice(DHCP_HOSTNAME_PREFIX);
+    let mut p = hex_start;
+    for &byte in &mac_m[3..6] {
+        buf[p] = HEX[(byte >> 4) as usize];
+        buf[p + 1] = HEX[(byte & 0x0F) as usize];
+        p += 2;
+    }
+    p
+}
+
+/// Build a DHCP Discover frame, optionally appending Option 12 for `MAC_M`.
+/// Returns `0` without writing when `out` is smaller than the encoded frame.
+pub(crate) fn encode_dhcp_discover_with_hostname(
+    src_mac: [u8; 6],
+    xid: u32,
+    include_hostname: bool,
+    out: &mut [u8],
+) -> usize {
+    let bootp_len: usize = if include_hostname {
+        240 + 16 + DHCP_OPT12_LEN
+    } else {
+        240 + 16
+    };
+    let udp_len: usize = 8 + bootp_len;
+    let ip_len: usize = 20 + udp_len;
+    let total: usize = 14 + ip_len;
+    if out.len() < total {
+        return 0;
+    }
+
+    out[..total].fill(0);
     out[0..6].fill(0xFF);
     out[6..12].copy_from_slice(&src_mac);
     out[12..14].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
 
     // IPv4 header
     out[14] = 0x45;
-    out[16..18].copy_from_slice(&(IP_LEN as u16).to_be_bytes());
+    out[16..18].copy_from_slice(&(ip_len as u16).to_be_bytes());
     out[22] = 64; // TTL
     out[23] = 17; // UDP
     out[30..34].fill(0xFF); // 255.255.255.255
@@ -1661,10 +1810,10 @@ pub fn encode_dhcp_discover(src_mac: [u8; 6], xid: u32, out: &mut [u8]) -> usize
     // UDP header (68 -> 67, checksum 0 optional for IPv4)
     out[34..36].copy_from_slice(&68u16.to_be_bytes());
     out[36..38].copy_from_slice(&67u16.to_be_bytes());
-    out[38..40].copy_from_slice(&(UDP_LEN as u16).to_be_bytes());
+    out[38..40].copy_from_slice(&(udp_len as u16).to_be_bytes());
 
     // BOOTP / DHCP Discover
-    let b = &mut out[42..TOTAL];
+    let b = &mut out[42..total];
     b[0] = 1; // BOOTREQUEST
     b[1] = 1; // Ethernet
     b[2] = 6; // HLEN
@@ -1672,15 +1821,23 @@ pub fn encode_dhcp_discover(src_mac: [u8; 6], xid: u32, out: &mut [u8]) -> usize
     b[28..34].copy_from_slice(&src_mac);
     b[236..240].copy_from_slice(&[99, 130, 83, 99]); // DHCP magic
     // Option 53 = DHCP Discover (1)
-    b[240] = 53;
-    b[241] = 1;
-    b[242] = 1;
+    let mut p = 240;
+    b[p..p + 3].copy_from_slice(&[53, 1, 1]);
+    p += 3;
     // Option 55 = Parameter Request List (mask, router, dns)
-    b[243] = 55;
-    b[244] = 2;
-    b[245] = 1;
-    b[246] = 3;
+    b[p..p + 4].copy_from_slice(&[55, 2, 1, 3]);
+    p += 4;
+    if include_hostname {
+        p = write_dhcp_hostname_opt(b, p, src_mac);
+    }
     // Option 255 = End
-    b[247] = 255;
-    TOTAL
+    b[p] = 255;
+    total
+}
+
+/// Build a minimal anonymous DHCP Discover frame (Eth + IPv4 + UDP + BOOTP + options).
+/// Omits Option 12 to keep `MAC_S` probes anonymous and preserve existing callers;
+/// `MAC_M` client Discovers use `encode_dhcp_discover_with_hostname`.
+pub fn encode_dhcp_discover(src_mac: [u8; 6], xid: u32, out: &mut [u8]) -> usize {
+    encode_dhcp_discover_with_hostname(src_mac, xid, false, out)
 }
