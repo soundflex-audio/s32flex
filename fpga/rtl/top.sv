@@ -173,7 +173,7 @@ module top(
  reg [47:0] mac = 0;
  reg [31:0] step = NCO_STEP_NOMINAL;
  reg [31:0] trans_state = 0, trans_value = 0;
- reg [31:0] shadow_token = 0, active_token = 0;
+ reg [31:0] shadow_token = 0, active_token = 0, prev_token = 0;
  reg [31:0] act_st = 0;
  reg        act_armed = 0, act_now = 0, act_apply_a67 = 0, active_bank = 0, swap_pulse = 0;
  reg [15:0] swap_count = 0;
@@ -581,25 +581,26 @@ module top(
  end
  wire beacon_sticky_now = (ctrl[0] && !beacon_en_d) || (beacon_sticky_cnt != 2'd0);
 
+ wire drain_a, drain_b;
  wire tx_cfg_wr = wr && (wr_addr[14:7] == 8'h02); // 0x0100..0x017F
  tx_port #(.PORT(0)) porta(
-  clk, port_a_eth_tx_ok, st_jam, now, phys_now[5:0], active_token, active_bank, swap_pulse, mac,
+  clk, port_a_eth_tx_ok, st_jam, now, phys_now[5:0], active_token, prev_token, active_bank, swap_pulse, mac,
   tick, beat, ctrl[0], ctrl[1], ctrl[2], beacon_sticky_now, act_armed, shadow_token, act_st,
   rate_dbl, rate_44k1, trans_state, trans_value,
   tx_cfg_wr, wr_addr[6:0], wd,
   hist_addr_a, (tdm_slot_d == 2'd0), hist_q,
   sending && !tx_link && !tx_started, tx_bytes, tx_patch_en, tx_patch_off, ia, cb, finish_a, sfd_a, beacon_sent_a,
-  sg_grant_a, ctrl_grant_a, sg_req_a, ctrl_req_a, tx_act_a, tx_bb_a,
+  sg_grant_a, ctrl_grant_a, sg_req_a, ctrl_req_a, tx_act_a, tx_bb_a, drain_b, drain_a,
   sg_tx_a, lost_a, sent_a
  );
  tx_port #(.PORT(1)) portb(
-  clk, port_b_eth_tx_ok, st_jam, now, phys_now[5:0], active_token, active_bank, swap_pulse, mac,
+  clk, port_b_eth_tx_ok, st_jam, now, phys_now[5:0], active_token, prev_token, active_bank, swap_pulse, mac,
   tick, beat, ctrl[0], ctrl[1], ctrl[2], beacon_sticky_now, act_armed, shadow_token, act_st,
   rate_dbl, rate_44k1, trans_state, trans_value,
   tx_cfg_wr, wr_addr[6:0], wd,
   hist_addr_b, (tdm_slot_d == 2'd1), hist_q,
   sending &&  tx_link && !tx_started, tx_bytes, tx_patch_en, tx_patch_off, ib, cb, finish_b, sfd_b, beacon_sent_b,
-  sg_grant_b, ctrl_grant_b, sg_req_b, ctrl_req_b, tx_act_b, tx_bb_b,
+  sg_grant_b, ctrl_grant_b, sg_req_b, ctrl_req_b, tx_act_b, tx_bb_b, drain_a, drain_b,
   sg_tx_b, lost_b, sent_b
  );
 
@@ -747,6 +748,7 @@ module top(
    miss_snap <= misses;
    if (act_now || (act_armed && act_reached)) begin
     active_bank  <= ~active_bank;
+    prev_token   <= active_token;
     active_token <= shadow_token;
     swap_count   <= swap_count + 16'd1;
     act_now      <= 1'b0;

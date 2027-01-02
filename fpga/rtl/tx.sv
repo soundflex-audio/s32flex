@@ -11,6 +11,7 @@ module tx_port #(parameter PORT = 0)(
  input [31:0] now,
  input [5:0]  phys_now,
  input [31:0] active_token,
+ input [31:0] prev_token,
  input active_bank,
  input swap_pulse,
  input [47:0] mac,
@@ -48,6 +49,8 @@ module tx_port #(parameter PORT = 0)(
  output ctrl_req,
  output tx_active,
  output bank_busy,
+ input  peer_drain_busy,
+ output drain_busy,
  output reg [2:0] tx,
  output reg [31:0] lost,
  output reg [31:0] frames
@@ -62,15 +65,16 @@ module tx_port #(parameter PORT = 0)(
  reg [31:0] tx_map[0:255]; // 2 banks x 8 streams x 16 words (1 DP16KD)
  reg [9:0]  map_diff_mask[0:7]; // bit w == 1 iff tx_map[0,s,w] != tx_map[1,s,w]
  reg [7:0]  desc_diff = 0, dst_hi_diff = 0, dst_id_diff = 0;
+ reg [7:0]  on_port[0:1];
  integer i;
  initial begin
   for (i = 0; i < 16; i = i + 1) begin desc[i] = 0; dst_hi[i] = 0; dst_id[i] = 0; end
   for (i = 0; i < 8; i = i + 1) begin due_phys[i] = 0; due_st[i] = 0; map_diff_mask[i] = 0; end
   for (i = 0; i < 256; i = i + 1) tx_map[i] = 32'hffffffff;
+  on_port[0] = 8'd0; on_port[1] = 8'd0;
  end
 
- reg [7:0] waitq = 0, shortq = 0, midq = 0;
- wire [7:0] eligible_queue = (|shortq) ? shortq : ((|midq) ? midq : waitq);
+ reg [7:0] waitq = 0, shortq = 0, midq = 0, q_bank = 0, hold_mig = 0;
  reg [2:0] scan = 0, rr = 0, cur_stream = 0;
  reg frame_bank = 0;
 
@@ -90,7 +94,7 @@ module tx_port #(parameter PORT = 0)(
  reg [1:0]  dibit = 0;
  reg busy = 0;
 
- wire [3:0]  cfg_rd_idx = cfg_wr ? {active_bank, cfg_addr[6:4]} : {active_bank, rr};
+ wire [3:0]  cfg_rd_idx = cfg_wr ? {active_bank, cfg_addr[6:4]} : {q_bank[rr], rr};
  wire [31:0] d          = {22'd0, desc[cfg_rd_idx]};
  wire [31:0] dst_hi_rd  = dst_hi[cfg_rd_idx];
  wire [31:0] dst_id_rd  = dst_id[cfg_rd_idx];
@@ -206,20 +210,29 @@ module tx_port #(parameter PORT = 0)(
  wire start      = !busy && !delay_valid && !valid && !tx[2] && (walk == 4'd0) && !tick;
 
  assign tx_active      = busy || delay_valid || valid || tx[2];
- assign sg_req         = start && tx_en && !cfg_wr && (beacon_rdy || eligible_queue[rr]);
  assign ctrl_req       = start && tx_en && ctrl;
- assign bank_busy      = (busy && !raw && !beacon && (frame_bank != active_bank));
+ wire [7:0] drain_wait = waitq & (q_bank ^ {8{active_bank}});
+ wire       drain_tx   = tx_active && !raw && !beacon && (frame_bank != active_bank);
+ assign drain_busy     = (|drain_wait) || drain_tx;
+ assign bank_busy      = (busy && !raw && !beacon && (frame_bank != active_bank)) || (|drain_wait);
  assign ctrl_sfd_pulse = sfd_d2;
 
  // Slot preservation mask at swap_pulse (symmetric bank0 != bank1 tracking; zero multi-port RAM fanout)
- reg [7:0] slot_keep;
+ reg [7:0] slot_keep, slot_drain;
  integer s_idx;
  always @* begin
   for (s_idx = 0; s_idx < 8; s_idx = s_idx + 1) begin
-   slot_keep[s_idx] = !desc_diff[s_idx] && !dst_hi_diff[s_idx] && !dst_id_diff[s_idx] &&
-                      (map_diff_mask[s_idx[2:0]] == 10'd0);
+   slot_keep[s_idx]  = !desc_diff[s_idx] && !dst_hi_diff[s_idx] && !dst_id_diff[s_idx] &&
+                       (map_diff_mask[s_idx[2:0]] == 10'd0);
+   slot_drain[s_idx] = slot_keep[s_idx] || !on_port[active_bank][s_idx];
   end
  end
+
+ // Drain pre-swap frames at highest priority (deadlock-free across mixed-FPP bidirectional swaps),
+ // and hold newly-changed/migrated active slots until the peer port finishes draining.
+ wire [7:0] eligible_queue = (|drain_wait) ? drain_wait : ((|shortq) ? shortq : ((|midq) ? midq : waitq));
+ wire       rr_ready       = eligible_queue[rr] && !hold_mig[rr];
+ assign sg_req             = start && tx_en && !cfg_wr && (beacon_rdy || rr_ready);
 
  always @(posedge clk) begin
   ctrl_done   <= 1'b0;
@@ -233,6 +246,7 @@ module tx_port #(parameter PORT = 0)(
      2'd0: begin
       desc[{~active_bank, cfg_addr[6:4]}] <= cfg_data[9:0];
       desc_diff[cfg_addr[6:4]] <= (cfg_data[9:0] != d[9:0]);
+      on_port[~active_bank][cfg_addr[6:4]] <= valid_desc(cfg_data) && (cfg_data[1] == PORT[0]);
      end
      2'd1: begin
       dst_hi[{~active_bank, cfg_addr[6:4]}] <= cfg_data;
@@ -254,13 +268,18 @@ module tx_port #(parameter PORT = 0)(
   end
 
   if (!tx_en || st_jam) begin
-   waitq  <= 8'd0;
-   shortq <= 8'd0;
-   midq   <= 8'd0;
+   waitq    <= 8'd0;
+   shortq   <= 8'd0;
+   midq     <= 8'd0;
+   hold_mig <= 8'd0;
   end else if (swap_pulse) begin
-   waitq  <= waitq  & slot_keep;
-   shortq <= shortq & slot_keep;
-   midq   <= midq   & slot_keep;
+   waitq    <= waitq  & slot_drain;
+   shortq   <= shortq & slot_drain;
+   midq     <= midq   & slot_drain;
+   q_bank   <= (q_bank & ~slot_keep) | ({8{active_bank}} & slot_keep);
+   hold_mig <= ~slot_keep & on_port[active_bank];
+  end else if (!peer_drain_busy) begin
+   hold_mig <= 8'd0;
   end
 
   if (st_jam) begin
@@ -282,17 +301,18 @@ module tx_port #(parameter PORT = 0)(
    walk <= walk - 4'd1;
    scan <= scan + 3'd1;
    if (eligible && (edges >= span)) begin
-    if (waitq[scan] && !(swap_pulse && !slot_keep[scan])) lost <= lost + 32'd1;
+    if (waitq[scan] && !(swap_pulse && !slot_drain[scan])) lost <= lost + 32'd1;
     due_phys[scan] <= phys_now - span;
     due_st[scan]   <= now;
     waitq[scan]    <= 1'b1;
+    q_bank[scan]   <= active_bank;
     shortq[scan]   <= (span == 6'd8);
     midq[scan]     <= (span == 6'd16);
    end
   end
 
   // Advance round-robin pointer while idle so eligible slot surfaces immediately
-  if (!busy && !eligible_queue[rr]) rr <= rr + 3'd1;
+  if (!busy && !rr_ready) rr <= rr + 3'd1;
 
   if (start && tx_en && (arb_grant_sg || arb_grant_ctrl)) begin
    busy     <= 1'b1;
@@ -329,7 +349,8 @@ module tx_port #(parameter PORT = 0)(
      waitq[rr]  <= 1'b0;
      shortq[rr] <= 1'b0;
      midq[rr]   <= 1'b0;
-     frame_bank <= active_bank;
+     frame_bank <= q_bank[rr];
+     session    <= (q_bank[rr] == active_bank) ? active_token : prev_token;
      cur_stream <= rr;
      rr         <= rr + 3'd1;
      base       <= due_phys[rr];
