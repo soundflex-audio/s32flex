@@ -2883,3 +2883,184 @@ fn config_layout_respects_capacity_and_keeps_existing_boards_compatible() {
         assert!(b + RECORD_AREA as u32 <= 0x0800_0000 + u32::from(kib) * 1024);
     }
 }
+
+#[test]
+fn sched_exact_optimizer_handles_real_96k_over8_and_minimal_migration() {
+    let make_tx = |id: u16, ch: u16, fpp: u16| TxStreamCfg {
+        dst_mac: CTRL_MAC,
+        dst_stream_id: id,
+        fpp,
+        channel_count: ch,
+        ..TxStreamCfg::EMPTY
+    };
+
+    // 1. Real 96 kHz 47ch route (PC 11+11+10 fpp32 + ESP 15 fpp16 + 2 clocks):
+    // must admit all 6 streams regardless of config ordering.
+    let esp_first = [
+        make_tx(1, 15, 16),
+        make_tx(2, 11, 32),
+        make_tx(3, 11, 32),
+        make_tx(4, 10, 32),
+        make_tx(5, 0, 32),
+        make_tx(6, 0, 16),
+    ];
+    let pc_first = [
+        make_tx(2, 11, 32),
+        make_tx(3, 11, 32),
+        make_tx(4, 10, 32),
+        make_tx(1, 15, 16),
+        make_tx(5, 0, 32),
+        make_tx(6, 0, 16),
+    ];
+    for cfg in [&esp_first, &pc_first] {
+        let p = sched::plan(cfg, 96_000, PortMode::Dual);
+        assert_eq!(p.rejected(), 0, "real 96k 47ch route must admit all 6 streams: {:?}", p.assign);
+        assert_eq!(p.load_bps, [77_088_000, 81_984_000]);
+    }
+
+    // 2. [8, 8, 16, 16] at 96 kHz / fpp=16: fits all 4 streams (80.640M + 80.640M).
+    let mix = [make_tx(1, 8, 16), make_tx(2, 8, 16), make_tx(3, 16, 16), make_tx(4, 16, 16)];
+    let pm = sched::plan(&mix, 96_000, PortMode::Dual);
+    assert_eq!(pm.rejected(), 0);
+    assert_eq!(pm.load_bps, [80_640_000, 80_640_000]);
+
+    // 3. >8 candidates ([1x8, 11]): globally selects 11ch + seven 1ch = 18ch, rejects 1 with TableFull.
+    let over8 = [
+        make_tx(1, 1, 32),
+        make_tx(2, 1, 32),
+        make_tx(3, 1, 32),
+        make_tx(4, 1, 32),
+        make_tx(5, 1, 32),
+        make_tx(6, 1, 32),
+        make_tx(7, 1, 32),
+        make_tx(8, 1, 32),
+        make_tx(9, 11, 32),
+    ];
+    let po = sched::plan(&over8, 48_000, PortMode::Dual);
+    assert!(matches!(po.assign[8], Assign::Port { .. }), "11ch stream must be admitted over 8th 1ch");
+    assert_eq!(po.rejected(), 1);
+    assert!(po.assign[..9].contains(&Assign::Rejected(RejectReason::TableFull)));
+
+    // 4. Channel-count priority over stream count (3x10ch > 4x2ch under tight cap).
+    let ch_vs_cnt = [
+        make_tx(1, 2, 8),
+        make_tx(2, 2, 8),
+        make_tx(3, 2, 8),
+        make_tx(4, 2, 8),
+        make_tx(5, 10, 8),
+        make_tx(6, 10, 8),
+        make_tx(7, 10, 8),
+    ];
+    let tight = SchedCtx {
+        primary: Port::A,
+        can_tx: [true, true],
+        aes67_streams_on: [4, 4], // ~45.14M / 45.64M left per port
+        bridge_active: false,
+    };
+    let pc = sched::plan_with_ctx(&ch_vs_cnt, 96_000, tight, None);
+    let admitted_ch: u16 = ch_vs_cnt
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| matches!(pc.assign[*i], Assign::Port { .. }))
+        .map(|(_, s)| s.channel_count)
+        .sum();
+    assert_eq!(admitted_ch, 20, "must maximize admitted channels (2x10ch=20ch) over 4x2ch");
+
+    // 5. Hot-add without migration: PC 32ch + clk32 packs A tightly (73.056M), leaving 52.552M on B,
+    // so adding ESP 15ch + clk16 preserves every existing pin with zero migrations.
+    let base_pc = [make_tx(2, 11, 32), make_tx(3, 11, 32), make_tx(4, 10, 32), make_tx(5, 0, 32)];
+    let p_base = sched::plan(&base_pc, 96_000, PortMode::Dual);
+    assert_eq!(p_base.load_bps, [73_056_000, 32_448_000]);
+    let p_add = sched::plan_with_ctx(&pc_first, 96_000, SchedCtx::from_mode(PortMode::Dual), Some(&p_base.pins));
+    assert_eq!(p_add.rejected(), 0);
+    assert_eq!(p_add.assign[0], p_base.assign[0]);
+    assert_eq!(p_add.assign[1], p_base.assign[1]);
+    assert_eq!(p_add.assign[2], p_base.assign[2]);
+    assert_eq!(p_add.assign[4], p_base.assign[3]);
+
+    // 6. Hot-add requiring minimal cross-port migration:
+    // A has two 8ch streams (56.064M), B has one 16ch stream (52.608M); adding a second 16ch stream
+    // can only fit by migrating ONE 8ch stream A->B, and it keeps its exact old FPGA slot index.
+    let mut prev_pins = [sched::SlotPin::EMPTY; HW_TX_STREAMS];
+    prev_pins[0] = sched::SlotPin { dst_mac: CTRL_MAC.0, dst_stream_id: 1, fpp: 16, channel_count: 8, port: Port::A, slot: 0 };
+    prev_pins[1] = sched::SlotPin { dst_mac: CTRL_MAC.0, dst_stream_id: 2, fpp: 16, channel_count: 8, port: Port::A, slot: 1 };
+    prev_pins[2] = sched::SlotPin { dst_mac: CTRL_MAC.0, dst_stream_id: 3, fpp: 16, channel_count: 16, port: Port::B, slot: 2 };
+    let p_mig = sched::plan_with_ctx(&mix, 96_000, SchedCtx::from_mode(PortMode::Dual), Some(&prev_pins));
+    assert_eq!(p_mig.rejected(), 0, "minimal cross-port migration must admit all 4 streams");
+    let mut migrated = 0usize;
+    for (i, pin) in prev_pins[..3].iter().enumerate() {
+        let Assign::Port { port, slot } = p_mig.assign[i] else { panic!("expected admitted") };
+        assert_eq!(slot, pin.slot, "migrated/pinned stream must keep its exact slot index");
+        if port != pin.port {
+            migrated += 1;
+        }
+    }
+    assert_eq!(migrated, 1, "exactly one live stream should migrate");
+
+    // 7. Mathematically unsolvable 96k PC32 + ESP16 + 2clk under 85M:
+    //    - Cold config admits 2 clocks + 38ch (rejects 10ch as OverBudget).
+    //    - Hot-add onto live PC 32ch + clk32 protects all 32 live PC channels and rejects new ESP16.
+    let esp16 = [
+        make_tx(1, 16, 16),
+        make_tx(2, 11, 32),
+        make_tx(3, 11, 32),
+        make_tx(4, 10, 32),
+        make_tx(5, 0, 32),
+        make_tx(6, 0, 16),
+    ];
+    let p16 = sched::plan(&esp16, 96_000, PortMode::Dual);
+    assert_eq!(p16.rejected(), 1);
+    assert_eq!(p16.assign[3], Assign::Rejected(RejectReason::OverBudget));
+    let p16_hot = sched::plan_with_ctx(
+        &esp16,
+        96_000,
+        SchedCtx::from_mode(PortMode::Dual),
+        Some(&p_base.pins),
+    );
+    assert_eq!(p16_hot.rejected(), 1);
+    assert_eq!(p16_hot.assign[0], Assign::Rejected(RejectReason::OverBudget), "must protect live PC 32ch");
+    assert!(matches!(p16_hot.assign[1], Assign::Port { .. }));
+    assert!(matches!(p16_hot.assign[2], Assign::Port { .. }));
+    assert!(matches!(p16_hot.assign[3], Assign::Port { .. }));
+
+    // 8. 96 kHz FPP16 [9, 5x8]: must find global 40ch optimal (8x5ch = 75.264 / 75.264 Mbps),
+    //    not stall at 39ch (9 + 6x5) under node budget.
+    let nine_plus_fives = [
+        make_tx(1, 9, 16),
+        make_tx(2, 5, 16),
+        make_tx(3, 5, 16),
+        make_tx(4, 5, 16),
+        make_tx(5, 5, 16),
+        make_tx(6, 5, 16),
+        make_tx(7, 5, 16),
+        make_tx(8, 5, 16),
+        make_tx(9, 5, 16),
+    ];
+    let p95 = sched::plan(&nine_plus_fives, 96_000, PortMode::Dual);
+    assert_eq!(p95.rejected(), 1);
+    assert_eq!(p95.assign[0], Assign::Rejected(RejectReason::TableFull));
+    assert_eq!(p95.load_bps, [75_264_000, 75_264_000]);
+
+    // 9. 48 kHz live 8x1ch streams with 2 new 1ch streams prepended: must keep all 8 live streams.
+    let live8: [TxStreamCfg; 8] = core::array::from_fn(|i| make_tx(10 + i as u16, 1, 32));
+    let p_live8 = sched::plan(&live8, 48_000, PortMode::Dual);
+    assert_eq!(p_live8.rejected(), 0);
+    let mut with_prepended = [make_tx(1, 1, 32); 10];
+    with_prepended[0] = make_tx(1, 1, 32);
+    with_prepended[1] = make_tx(2, 1, 32);
+    for i in 0..8 {
+        with_prepended[i + 2] = live8[i];
+    }
+    let p_keep8 = sched::plan_with_ctx(
+        &with_prepended,
+        48_000,
+        SchedCtx::from_mode(PortMode::Dual),
+        Some(&p_live8.pins),
+    );
+    assert_eq!(p_keep8.rejected(), 2);
+    assert_eq!(p_keep8.assign[0], Assign::Rejected(RejectReason::TableFull));
+    assert_eq!(p_keep8.assign[1], Assign::Rejected(RejectReason::TableFull));
+    for i in 0..8 {
+        assert_eq!(p_keep8.assign[i + 2], p_live8.assign[i], "live stream {i} must stay untouched");
+    }
+}

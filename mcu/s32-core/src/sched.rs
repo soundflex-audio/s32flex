@@ -150,16 +150,241 @@ impl Plan {
     }
 }
 
-fn next_free_slot(slot_used: &[bool; HW_TX_STREAMS]) -> Option<u8> {
-    for (idx, &u) in slot_used.iter().enumerate() {
-        if !u {
-            return Some(idx as u8);
-        }
-    }
-    None
+#[derive(Clone, Copy)]
+struct Cand {
+    idx: u8,
+    ch: u8,
+    bps: u32,
+    pin_port: u8,
+    pin_slot: u8,
 }
 
-/// Slot-stable two-pass greedy bin packer (preserves live slots across repacks).
+impl Cand {
+    const EMPTY: Self = Self { idx: 0, ch: 0, bps: 0, pin_port: 0xFF, pin_slot: 0xFF };
+}
+
+#[derive(Clone, Copy)]
+struct Cur {
+    rem: [u32; 2],
+    k0: u32,
+    k1: u32,
+    pri_m: u32,
+    used_m: u32,
+    pb_m: u32,
+    slots: u8,
+}
+
+struct SearchCtx<'a> {
+    cands: &'a [Cand],
+    pri: u8,
+    cur: Cur,
+    best_k: [u32; 4],
+    best_used: u32,
+    best_pb: u32,
+    has_best: bool,
+    nodes: u16,
+}
+
+fn dfs(ctx: &mut SearchCtx<'_>, pos: usize, prev_skipped: bool) {
+    if ctx.cur.slots == 0 || pos >= ctx.cands.len() {
+        let sc = [ctx.cur.k0, ctx.cur.k1, ctx.cur.rem[0].max(ctx.cur.rem[1]), ctx.cur.pri_m];
+        let mut better = !ctx.has_best;
+        if !better {
+            for i in 0..4 {
+                if sc[i] != ctx.best_k[i] {
+                    better = sc[i] > ctx.best_k[i];
+                    break;
+                }
+            }
+        }
+        if better {
+            ctx.has_best = true;
+            ctx.best_k = sc;
+            ctx.best_used = ctx.cur.used_m;
+            ctx.best_pb = ctx.cur.pb_m;
+        }
+        return;
+    }
+    if ctx.nodes >= 2_048 {
+        return;
+    }
+    ctx.nodes += 1;
+    let tail = &ctx.cands[pos..];
+    if ctx.has_best {
+        let sl = usize::from(ctx.cur.slots);
+        let max_rem = ctx.cur.rem[0].max(ctx.cur.rem[1]);
+        let mut min_bps = u32::MAX;
+        let mut avail_clk = 0usize;
+        for item in tail {
+            if item.bps <= max_rem {
+                if item.bps < min_bps {
+                    min_bps = item.bps;
+                }
+                if item.ch == 0 {
+                    avail_clk += 1;
+                }
+            }
+        }
+        let fit = if min_bps == u32::MAX {
+            0
+        } else {
+            ((ctx.cur.rem[0] / min_bps) + (ctx.cur.rem[1] / min_bps)).min(sl as u32) as usize
+        };
+        let rem_clk = avail_clk.min(fit);
+        let need_clk = (ctx.best_k[0] >> 28).saturating_sub(ctx.cur.k0 >> 28) as usize;
+        let aud_cap = fit.saturating_sub(need_clk);
+        let (mut add_live, mut add_new, mut lt, mut nt) = (0u32, 0u32, 0usize, 0usize);
+        for item in tail {
+            if item.ch == 0 || item.bps > max_rem {
+                continue;
+            }
+            if item.pin_port < 2 {
+                if lt < aud_cap {
+                    add_live += u32::from(item.ch);
+                    lt += 1;
+                }
+            } else if nt < aud_cap {
+                add_new += u32::from(item.ch);
+                nt += 1;
+            }
+        }
+        let take = (lt + nt).min(aud_cap) as u32;
+        let ub_k0 = ctx.cur.k0
+            + ((rem_clk as u32) << 28)
+            + (add_live << 16)
+            + ((add_live + add_new) << 4)
+            + take;
+        if ub_k0 < ctx.best_k[0] {
+            return;
+        }
+    }
+
+    let c = tail[0];
+    let dominated = prev_skipped
+        && pos > 0
+        && c.pin_port >= 2
+        && ctx.cands[pos - 1].pin_port >= 2
+        && c.ch == ctx.cands[pos - 1].ch
+        && c.bps == ctx.cands[pos - 1].bps;
+    if !dominated {
+        let bit = 1u32 << pos;
+        let pbit = 1u32 << (31 - c.idx);
+        let dk0 = if c.ch == 0 {
+            1u32 << 28
+        } else {
+            let ch = u32::from(c.ch);
+            ((if c.pin_port < 2 { ch } else { 0 }) << 16) | (ch << 4) | 1
+        };
+        let p0 = if c.pin_port < 2 { c.pin_port } else { ctx.pri };
+        let saved = ctx.cur;
+        for act in 0..2u8 {
+            let port = p0 ^ act;
+            let pu = port as usize;
+            if c.bps <= saved.rem[pu] {
+                let same = u32::from(c.pin_port == port);
+                let dk1 = (same << 8)
+                    + if c.ch == 0 { (same << 4) + u32::from(port == ctx.pri) } else { 0 };
+                ctx.cur.rem[pu] -= c.bps;
+                ctx.cur.slots -= 1;
+                ctx.cur.k0 += dk0;
+                ctx.cur.k1 += dk1;
+                ctx.cur.used_m |= bit;
+                ctx.cur.pb_m |= if port == 1 { bit } else { 0 };
+                ctx.cur.pri_m |= if port == ctx.pri { pbit } else { 0 };
+                dfs(ctx, pos + 1, false);
+                ctx.cur = saved;
+            }
+        }
+    }
+    dfs(ctx, pos + 1, true);
+}
+
+#[inline(never)]
+fn solve_cands(cands: &mut [Cand], capacity: [u32; 2], pri: u8, out: &mut Plan) {
+    // Stable insertion sort into 3 segments:
+    //   clock-only (pinned first), pinned live audio by ch desc, new audio by ch desc (tie: bps asc).
+    let rank = |c: Cand| -> u16 {
+        let grp = if c.ch == 0 { 0u16 } else { 2 } + u16::from(c.pin_port >= 2);
+        (grp << 8) | u16::from(if c.ch == 0 { 0 } else { 255 - c.ch })
+    };
+    for i in 1..cands.len() {
+        let key = cands[i];
+        let kr = rank(key);
+        let mut j = i;
+        while j > 0 {
+            let a = cands[j - 1];
+            let ar = rank(a);
+            if ar < kr || (ar == kr && a.bps <= key.bps) {
+                break;
+            }
+            cands[j] = a;
+            j -= 1;
+        }
+        cands[j] = key;
+    }
+
+    let mut ctx = SearchCtx {
+        cands,
+        pri,
+        cur: Cur {
+            rem: capacity,
+            k0: 0,
+            k1: 0,
+            pri_m: 0,
+            used_m: 0,
+            pb_m: 0,
+            slots: HW_TX_STREAMS as u8,
+        },
+        best_k: [0; 4],
+        best_used: 0,
+        best_pb: 0,
+        has_best: false,
+        nodes: 0,
+    };
+    dfs(&mut ctx, 0, false);
+
+    let best_used = ctx.best_used;
+    let best_pb = ctx.best_pb;
+    let full = best_used.count_ones() >= HW_TX_STREAMS as u32;
+
+    // Keep exact prev_pins.slot for pinned & migrated streams first (preserves FPGA slot_keep
+    // for unchanged streams and guarantees clean old-port drain on migration).
+    let mut slot_mask = 0u8;
+    for pass in 0..2 {
+        for (k, c) in cands.iter().enumerate() {
+            let bit = 1u32 << k;
+            let Some(dst) = out.assign.get_mut(usize::from(c.idx)) else { continue };
+            if (best_used & bit) == 0 {
+                if pass == 0 && full {
+                    *dst = Assign::Rejected(RejectReason::TableFull);
+                }
+                continue;
+            }
+            if matches!(*dst, Assign::Port { .. }) {
+                continue;
+            }
+            let sl = if pass == 0 {
+                if c.pin_slot < HW_TX_STREAMS as u8 && (slot_mask & (1u8 << c.pin_slot)) == 0 {
+                    c.pin_slot
+                } else {
+                    continue;
+                }
+            } else {
+                let s = slot_mask.trailing_ones() as u8;
+                if s >= HW_TX_STREAMS as u8 {
+                    continue;
+                }
+                s
+            };
+            slot_mask |= 1u8 << sl;
+            let p = usize::from((best_pb & bit) != 0);
+            out.load_bps[p] += c.bps;
+            *dst = Assign::Port { port: if p == 0 { Port::A } else { Port::B }, slot: sl };
+        }
+    }
+}
+
+/// Optimal two-port / 8-slot bin packer with minimal-migration pin preservation.
 pub fn plan_with_ctx(
     streams: &[TxStreamCfg],
     sample_rate: u32,
@@ -169,7 +394,9 @@ pub fn plan_with_ctx(
     plan_iter(streams.iter(), sample_rate, ctx, prev_pins)
 }
 
-// The compact node yields entries on demand. Rewind without a stack copy of the table.
+// Single-pass extraction + Branch-and-Bound over up to MAX_TX_STREAMS candidates
+// targeting HW_TX_STREAMS (8) hardware slots and 2 Ethernet ports.
+#[inline(never)]
 pub(crate) fn plan_iter<T: core::borrow::Borrow<TxStreamCfg>>(
     streams: impl ExactSizeIterator<Item = T> + Clone,
     sample_rate: u32,
@@ -177,109 +404,67 @@ pub(crate) fn plan_iter<T: core::borrow::Borrow<TxStreamCfg>>(
     prev_pins: Option<&[SlotPin; HW_TX_STREAMS]>,
 ) -> Plan {
     let n = streams.len().min(MAX_TX_STREAMS);
-
     let capacity = [ctx.port_capacity(Port::A), ctx.port_capacity(Port::B)];
+    let max_cap = capacity[0].max(capacity[1]);
     let mut out = Plan::EMPTY;
     out.count = n;
-    let mut slot_used = [false; HW_TX_STREAMS];
-    let mut placed = [false; MAX_TX_STREAMS];
 
-    // Pass 0: keep previously admitted streams pinned to their exact FPGA slot index
-    // if their assigned port is still TX-enabled and within the updated budget.
-    if let Some(prev) = prev_pins {
-        for pass_clock_only in [true, false] {
-            for (i, entry) in streams.clone().take(n).enumerate() {
-                let s = entry.borrow();
-                if placed[i] || (s.channel_count == 0) != pass_clock_only {
-                    continue;
-                }
+    let mut cands = [Cand::EMPTY; MAX_TX_STREAMS];
+    let mut m = 0usize;
+    let mut pin_claimed = [false; HW_TX_STREAMS];
+
+    for pass in 0..2u8 {
+        if pass == 1 {
+            if m == 0 {
+                return out;
+            }
+            solve_cands(&mut cands[..m], capacity, ctx.primary as u8, &mut out);
+        }
+        for (i, entry) in streams.clone().take(n).enumerate() {
+            let s = entry.borrow();
+            if pass == 0 {
                 if !validate_tx_stream(s) {
                     out.assign[i] = Assign::Rejected(RejectReason::Invalid);
-                    placed[i] = true;
                     continue;
                 }
                 let Some(bps) = stream_bps(s.channel_count, s.fpp, sample_rate) else {
                     out.assign[i] = Assign::Rejected(RejectReason::Invalid);
-                    placed[i] = true;
                     continue;
                 };
-                if let Some(pin) = prev.iter().find(|p| p.matches(s)) {
-                    let p_idx = pin.port as usize;
-                    let slot_idx = usize::from(pin.slot);
-                    if slot_idx < HW_TX_STREAMS
-                        && !slot_used[slot_idx]
-                        && ctx.can_tx[p_idx]
-                        && out.load_bps[p_idx].saturating_add(bps) <= capacity[p_idx]
-                    {
-                        slot_used[slot_idx] = true;
-                        placed[i] = true;
-                        out.load_bps[p_idx] += bps;
-                        out.assign[i] = Assign::Port { port: pin.port, slot: pin.slot };
-                        out.pins[slot_idx] = *pin;
+                out.assign[i] = Assign::Rejected(RejectReason::OverBudget);
+                if bps > max_cap {
+                    continue;
+                }
+                let mut pin_port = 0xFFu8;
+                let mut pin_slot = 0xFFu8;
+                if let Some(prev) = prev_pins {
+                    for (pi, p) in prev.iter().enumerate() {
+                        if !pin_claimed[pi] && p.matches(s) {
+                            pin_claimed[pi] = true;
+                            pin_port = p.port as u8;
+                            pin_slot = p.slot;
+                            break;
+                        }
                     }
                 }
-            }
-        }
-    }
-
-    // Pass 1: pack remaining streams (clock-only first, then configuration order).
-    for pass_clock_only in [true, false] {
-        for (i, entry) in streams.clone().take(n).enumerate() {
-            let s = entry.borrow();
-            if placed[i] || (s.channel_count == 0) != pass_clock_only {
-                continue;
-            }
-            if !validate_tx_stream(s) {
-                out.assign[i] = Assign::Rejected(RejectReason::Invalid);
-                placed[i] = true;
-                continue;
-            }
-            let Some(bps) = stream_bps(s.channel_count, s.fpp, sample_rate) else {
-                out.assign[i] = Assign::Rejected(RejectReason::Invalid);
-                placed[i] = true;
-                continue;
-            };
-            let Some(slot) = next_free_slot(&slot_used) else {
-                out.assign[i] = Assign::Rejected(RejectReason::TableFull);
-                placed[i] = true;
-                continue;
-            };
-            let mut chosen = None;
-            for port in [ctx.primary, ctx.primary.other()] {
-                let p_idx = port as usize;
-                if ctx.can_tx[p_idx] && out.load_bps[p_idx].saturating_add(bps) <= capacity[p_idx] {
-                    chosen = Some(port);
-                    break;
-                }
-            }
-            match chosen {
-                Some(port) => {
-                    let p_idx = port as usize;
-                    let s_idx = usize::from(slot);
-                    slot_used[s_idx] = true;
-                    placed[i] = true;
-                    out.load_bps[p_idx] += bps;
-                    out.assign[i] = Assign::Port { port, slot };
-                    out.pins[s_idx] = SlotPin {
-                        dst_mac: s.dst_mac.0,
-                        dst_stream_id: s.dst_stream_id,
-                        fpp: s.fpp,
-                        channel_count: s.channel_count,
-                        port,
-                        slot,
-                    };
-                }
-                None => {
-                    out.assign[i] = Assign::Rejected(RejectReason::OverBudget);
-                    placed[i] = true;
-                }
+                cands[m] = Cand { idx: i as u8, ch: s.channel_count as u8, bps, pin_port, pin_slot };
+                m += 1;
+            } else if let Assign::Port { port, slot } = out.assign[i] {
+                out.pins[usize::from(slot)] = SlotPin {
+                    dst_mac: s.dst_mac.0,
+                    dst_stream_id: s.dst_stream_id,
+                    fpp: s.fpp,
+                    channel_count: s.channel_count,
+                    port,
+                    slot,
+                };
             }
         }
     }
     out
 }
 
-/// Stateless two-pass greedy bin packer (clock-only streams first, then config order).
+/// Stateless optimal two-port / 8-slot bin packer.
 pub fn plan(streams: &[TxStreamCfg], sample_rate: u32, mode: PortMode) -> Plan {
     plan_with_ctx(streams, sample_rate, SchedCtx::from_mode(mode), None)
 }
