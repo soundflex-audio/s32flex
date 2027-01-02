@@ -603,3 +603,296 @@ fn autosafe_failover_while_replugged_secondary_is_still_probing() {
         assert_eq!(sp.role().primary_eth(), primary.other());
     }
 }
+
+fn build_partner_lacpdu(
+    partner_sys: [u8; 6],
+    key: u16,
+    port_num: u16,
+    state: u8,
+    our_sys: [u8; 6],
+    our_port: u16,
+) -> Vec<u8> {
+    let mut f = vec![0u8; 124];
+    f[0..6].copy_from_slice(&s32_core::smart_port::LACP_DST_MAC);
+    f[6..12].copy_from_slice(&partner_sys);
+    f[12..14].copy_from_slice(&s32_core::smart_port::ETHERTYPE_LACP.to_be_bytes());
+    f[14] = 0x01;
+    f[15] = 0x01;
+    f[16] = 0x01;
+    f[17] = 20;
+    f[18..20].copy_from_slice(&0x8000u16.to_be_bytes());
+    f[20..26].copy_from_slice(&partner_sys);
+    f[26..28].copy_from_slice(&key.to_be_bytes());
+    f[28..30].copy_from_slice(&0x8000u16.to_be_bytes());
+    f[30..32].copy_from_slice(&port_num.to_be_bytes());
+    f[32] = state;
+    f[36] = 0x02;
+    f[37] = 20;
+    f[38..40].copy_from_slice(&0x8000u16.to_be_bytes());
+    f[40..46].copy_from_slice(&our_sys);
+    f[46..48].copy_from_slice(&1u16.to_be_bytes());
+    f[48..50].copy_from_slice(&0x8000u16.to_be_bytes());
+    f[50..52].copy_from_slice(&our_port.to_be_bytes());
+    f[52] = 0x3F;
+    f[56] = 0x03;
+    f[57] = 16;
+    f
+}
+
+#[test]
+fn lacp_fixed_actor_port_and_surviving_member_keepalive() {
+    let mut sp = SmartPortManager::new();
+    sp.init(MAC_M, PortPolicy::AutoSafe, false);
+    let mut fpga = MockFpga::new();
+    let mut tx_buf = [0u8; MAX_FRAME];
+    let partner = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01];
+    let mac_s = slave_mac(MAC_M);
+
+    // Start with Port B only so active_port becomes B; Actor Port Number must still be 2 on B and 1 on A.
+    let hw_b = PortHwState {
+        links: LinkStatus { a_up: false, b_up: true },
+        smart_stat: SMART_PLL_LOCKED,
+        smart_bcast: BCAST_ETH_SEEN_B | BCAST_BRIDGE_IDLE,
+        ctrl_drops: 0,
+    };
+    let hw_both = dual_hw();
+    let _ = sp.poll(100, hw_b);
+    let _ = sp.poll(200, hw_both);
+    drain_probes(&mut sp, &mut fpga, &mut tx_buf);
+    for (port, frame) in &fpga.tx_sent {
+        if frame[12..14] == s32_core::smart_port::ETHERTYPE_LACP.to_be_bytes() {
+            let exp_port = if *port == Port::A { 1u16 } else { 2u16 };
+            let exp_src = if *port == Port::A { MAC_M } else { mac_s };
+            assert_eq!(&frame[6..12], &exp_src);
+            assert_eq!(u16::from_be_bytes([frame[30], frame[31]]), exp_port);
+        }
+    }
+
+    // Complete 2-step handshake echoing fixed Actor Port 1 (A) and 2 (B) while active_port is B.
+    let p_a = build_partner_lacpdu(partner, 7, 11, 0x1F, MAC_M, 1);
+    let p_b = build_partner_lacpdu(partner, 7, 12, 0x1F, MAC_M, 2);
+    let _ = sp.on_rx_frame(300, Port::A, &p_a, hw_both);
+    let _ = sp.on_rx_frame(300, Port::B, &p_b, hw_both);
+    let _ = sp.poll(310, hw_both);
+    assert_eq!(sp.role(), EffectivePortRole::Lacp { primary: Port::B });
+
+    // Unplug Port A: surviving Port B MUST keep sending periodic LACPDUs with Sync+Collecting+Distributing.
+    fpga.tx_sent.clear();
+    let _ = sp.poll(400, hw_b);
+    drain_probes(&mut sp, &mut fpga, &mut tx_buf);
+    fpga.tx_sent.clear();
+    let _ = sp.poll(1_500, hw_b);
+    drain_probes(&mut sp, &mut fpga, &mut tx_buf);
+    assert!(
+        fpga.tx_sent.iter().any(|(p, f)| {
+            *p == Port::B
+                && f[12..14] == s32_core::smart_port::ETHERTYPE_LACP.to_be_bytes()
+                && u16::from_be_bytes([f[30], f[31]]) == 2
+                && (f[32] & 0x38) == 0x38
+        }),
+        "expected surviving Port B periodic LACPDU with port_num=2 and Sync|Collect|Distrib"
+    );
+    assert!(!fpga.tx_sent.iter().any(|(p, _)| *p == Port::A));
+
+    // Re-plug A and drop Sync on B only: role falls back to ActiveStandby(LacpLost) on surviving A,
+    // B drops Sync|Collect|Distrib while confirmed A keeps them.
+    let _ = sp.poll(1_600, hw_both);
+    let _ = sp.on_rx_frame(1_650, Port::A, &p_a, hw_both);
+    let _ = sp.on_rx_frame(1_650, Port::B, &p_b, hw_both);
+    let _ = sp.poll(1_660, hw_both);
+    assert_eq!(sp.role(), EffectivePortRole::Lacp { primary: Port::B });
+    drain_probes(&mut sp, &mut fpga, &mut tx_buf);
+    fpga.tx_sent.clear();
+    let p_b_drop = build_partner_lacpdu(partner, 7, 12, 0x07, MAC_M, 2);
+    let _ = sp.on_rx_frame(1_700, Port::B, &p_b_drop, hw_both);
+    drain_probes(&mut sp, &mut fpga, &mut tx_buf);
+    assert_eq!(
+        sp.role(),
+        EffectivePortRole::ActiveStandby {
+            active: Port::A,
+            reason: StandbyReason::LacpLost,
+        }
+    );
+    let state_a = fpga.tx_sent.iter().find_map(|(p, f)| (*p == Port::A).then_some(f[32])).unwrap();
+    let state_b = fpga.tx_sent.iter().find_map(|(p, f)| (*p == Port::B).then_some(f[32])).unwrap();
+    assert_eq!(state_a & 0x38, 0x38, "surviving Port A keeps Sync|Collect|Distrib");
+    assert_eq!(state_b & 0x38, 0x00, "withdrawn Port B clears Sync|Collect|Distrib");
+
+    // Two conflicting partner switches plugged simultaneously must both stay unselected.
+    let mut sp_conflict = SmartPortManager::new();
+    sp_conflict.init(MAC_M, PortPolicy::Lacp, false);
+    let mut fpga_c = MockFpga::new();
+    let _ = sp_conflict.poll(100, hw_both);
+    let sw1 = [0xAA, 0x00, 0x00, 0x00, 0x00, 0x01];
+    let sw2 = [0xAA, 0x00, 0x00, 0x00, 0x00, 0x02];
+    let _ = sp_conflict.on_rx_frame(150, Port::A, &build_partner_lacpdu(sw1, 7, 1, 0x1F, MAC_M, 1), hw_both);
+    let _ = sp_conflict.on_rx_frame(150, Port::B, &build_partner_lacpdu(sw2, 7, 1, 0x1F, MAC_M, 2), hw_both);
+    drain_probes(&mut sp_conflict, &mut fpga_c, &mut tx_buf);
+    assert_ne!(sp_conflict.role(), EffectivePortRole::Lacp { primary: Port::A });
+    for (_, f) in fpga_c.tx_sent.iter().filter(|(_, f)| f[12..14] == s32_core::smart_port::ETHERTYPE_LACP.to_be_bytes()) {
+        assert_eq!(f[32] & 0x38, 0x00, "conflicting switches must not assert Sync|Collect|Distrib");
+    }
+}
+
+#[test]
+fn lacp_active_port_short_timeout_fails_over_to_confirmed_peer() {
+    let mut sp = SmartPortManager::new();
+    sp.init(MAC_M, PortPolicy::AutoSafe, false);
+    let mut fpga = MockFpga::new();
+    let mut tx_buf = [0u8; MAX_FRAME];
+    let partner = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02];
+    let hw_b = PortHwState {
+        links: LinkStatus { a_up: false, b_up: true },
+        smart_stat: SMART_PLL_LOCKED,
+        smart_bcast: BCAST_ETH_SEEN_B | BCAST_BRIDGE_IDLE,
+        ctrl_drops: 0,
+    };
+    let hw_both = dual_hw();
+    let _ = sp.poll(100, hw_b);
+    let _ = sp.poll(200, hw_both);
+    let p_a = build_partner_lacpdu(partner, 7, 11, 0x1F, MAC_M, 1);
+    let p_b = build_partner_lacpdu(partner, 7, 12, 0x1F, MAC_M, 2);
+    let _ = sp.on_rx_frame(300, Port::A, &p_a, hw_both);
+    let _ = sp.on_rx_frame(300, Port::B, &p_b, hw_both);
+    let _ = sp.poll(310, hw_both);
+    assert_eq!(sp.role(), EffectivePortRole::Lacp { primary: Port::B });
+
+    // Refresh only Port A so Port B hits LACP_SHORT_TIMEOUT_MS (3000 ms).
+    let _ = sp.on_rx_frame(2_000, Port::A, &p_a, hw_both);
+    drain_probes(&mut sp, &mut fpga, &mut tx_buf);
+    fpga.tx_sent.clear();
+    let _ = sp.poll(3_400, hw_both);
+    drain_probes(&mut sp, &mut fpga, &mut tx_buf);
+    assert_eq!(
+        sp.role(),
+        EffectivePortRole::ActiveStandby {
+            active: Port::A,
+            reason: StandbyReason::LacpLost,
+        }
+    );
+    let state_a = fpga.tx_sent.iter().find_map(|(p, f)| (*p == Port::A && f[12..14] == s32_core::smart_port::ETHERTYPE_LACP.to_be_bytes()).then_some(f[32])).unwrap();
+    let state_b = fpga.tx_sent.iter().find_map(|(p, f)| (*p == Port::B && f[12..14] == s32_core::smart_port::ETHERTYPE_LACP.to_be_bytes()).then_some(f[32])).unwrap();
+    assert_eq!(state_a & 0x38, 0x38, "confirmed Port A keeps Sync|Collect|Distrib");
+    assert_eq!(state_b & 0x38, 0x00, "timed-out Port B clears Sync|Collect|Distrib");
+}
+
+#[test]
+fn lacp_step1_handshake_survives_poll_and_replug_preserves_surviving_distrib() {
+    let mut sp = SmartPortManager::new();
+    sp.init(MAC_M, PortPolicy::AutoSafe, false);
+    let mut fpga = MockFpga::new();
+    let mut tx_buf = [0u8; MAX_FRAME];
+    let partner = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x03];
+    let hw_both = dual_hw();
+    let hw_b = PortHwState {
+        links: LinkStatus { a_up: false, b_up: true },
+        smart_stat: SMART_PLL_LOCKED,
+        smart_bcast: BCAST_ETH_SEEN_B | BCAST_BRIDGE_IDLE,
+        ctrl_drops: 0,
+    };
+    let _ = sp.poll(1, hw_both);
+    drain_probes(&mut sp, &mut fpga, &mut tx_buf);
+    fpga.tx_sent.clear();
+
+    // Partner sends step-1 SYNC|AGG (0x0F, no COLLECT yet); poll() runs before flush_tx().
+    let p_a1 = build_partner_lacpdu(partner, 7, 11, 0x0F, [0; 6], 0);
+    let p_b1 = build_partner_lacpdu(partner, 7, 12, 0x0F, [0; 6], 0);
+    let _ = sp.on_rx_frame(100, Port::A, &p_a1, hw_both);
+    let _ = sp.on_rx_frame(100, Port::B, &p_b1, hw_both);
+    let _ = sp.poll(101, hw_both);
+    drain_probes(&mut sp, &mut fpga, &mut tx_buf);
+    let flags: Vec<(Port, u8)> = fpga
+        .tx_sent
+        .iter()
+        .filter(|(_, f)| f[12..14] == s32_core::smart_port::ETHERTYPE_LACP.to_be_bytes())
+        .map(|(p, f)| (*p, f[32]))
+        .collect();
+    assert!(
+        flags.iter().any(|(p, s)| *p == Port::A && (*s & 0x38) == 0x18)
+            && flags.iter().any(|(p, s)| *p == Port::B && (*s & 0x38) == 0x18),
+        "step-1 LACPDU must keep SYNC|COLLECT (0x1F) across poll(): {flags:?}"
+    );
+
+    // Complete step-2 confirmation, unplug A, then replug A with step-1 0x0F:
+    // surviving confirmed Port B must NOT lose DISTRIB while A finishes step-1.
+    let p_a2 = build_partner_lacpdu(partner, 7, 11, 0x1F, MAC_M, 1);
+    let p_b2 = build_partner_lacpdu(partner, 7, 12, 0x1F, MAC_M, 2);
+    let _ = sp.on_rx_frame(150, Port::A, &p_a2, hw_both);
+    let _ = sp.on_rx_frame(150, Port::B, &p_b2, hw_both);
+    let _ = sp.poll(160, hw_both);
+    assert_eq!(sp.role(), EffectivePortRole::Lacp { primary: Port::A });
+
+    let _ = sp.poll(200, hw_b);
+    assert_eq!(sp.role(), EffectivePortRole::Single(Port::B));
+    let _ = sp.poll(300, hw_both);
+    drain_probes(&mut sp, &mut fpga, &mut tx_buf);
+    fpga.tx_sent.clear();
+    let _ = sp.on_rx_frame(350, Port::A, &p_a1, hw_both);
+    let _ = sp.poll(351, hw_both);
+    drain_probes(&mut sp, &mut fpga, &mut tx_buf);
+    assert!(
+        fpga.tx_sent.iter().any(|(p, f)| {
+            *p == Port::A
+                && f[12..14] == s32_core::smart_port::ETHERTYPE_LACP.to_be_bytes()
+                && (f[32] & 0x38) == 0x18
+        }),
+        "replugged Port A must advertise SYNC|COLLECT"
+    );
+    // Surviving Port B periodic keepalive must still advertise SYNC|COLLECT|DISTRIB.
+    fpga.tx_sent.clear();
+    let _ = sp.poll(1_400, hw_both);
+    drain_probes(&mut sp, &mut fpga, &mut tx_buf);
+    assert!(
+        fpga.tx_sent.iter().any(|(p, f)| {
+            *p == Port::B
+                && f[12..14] == s32_core::smart_port::ETHERTYPE_LACP.to_be_bytes()
+                && (f[32] & 0x38) == 0x38
+        }),
+        "surviving Port B must keep SYNC|COLLECT|DISTRIB while Port A handshakes"
+    );
+}
+
+#[test]
+fn forced_lacp_policy_unplug_primary_switches_to_single_and_reaggregates() {
+    let mut sp = SmartPortManager::new();
+    sp.init(MAC_M, PortPolicy::Lacp, false);
+    let mut fpga = MockFpga::new();
+    let mut tx_buf = [0u8; MAX_FRAME];
+    let partner = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x04];
+    let hw_both = dual_hw();
+    let hw_b = PortHwState {
+        links: LinkStatus { a_up: false, b_up: true },
+        smart_stat: SMART_PLL_LOCKED,
+        smart_bcast: BCAST_ETH_SEEN_B | BCAST_BRIDGE_IDLE,
+        ctrl_drops: 0,
+    };
+
+    let _ = sp.poll(1, hw_both);
+    let p_a = build_partner_lacpdu(partner, 7, 11, 0x1F, MAC_M, 1);
+    let p_b = build_partner_lacpdu(partner, 7, 12, 0x1F, MAC_M, 2);
+    let _ = sp.on_rx_frame(100, Port::A, &p_a, hw_both);
+    let _ = sp.on_rx_frame(100, Port::B, &p_b, hw_both);
+    let _ = sp.poll(101, hw_both);
+    assert_eq!(sp.role(), EffectivePortRole::Lacp { primary: Port::A });
+
+    // Unplug primary Port A: role must immediately drop to Single(Port::B), not stay Lacp(A).
+    let _ = sp.poll(110, hw_b);
+    assert_eq!(sp.role(), EffectivePortRole::Single(Port::B));
+    let _ = sp.on_rx_frame(2_000, Port::B, &p_b, hw_b);
+    let _ = sp.on_rx_frame(4_000, Port::B, &p_b, hw_b);
+    let _ = sp.poll(5_200, hw_b);
+    assert_eq!(sp.role(), EffectivePortRole::Single(Port::B));
+
+    // Re-plug Port A: immediately enqueues LACPDUs and re-aggregates with B as primary.
+    drain_probes(&mut sp, &mut fpga, &mut tx_buf);
+    fpga.tx_sent.clear();
+    let _ = sp.poll(5_300, hw_both);
+    drain_probes(&mut sp, &mut fpga, &mut tx_buf);
+    assert!(fpga.tx_sent.iter().any(|(p, f)| {
+        *p == Port::A && f[12..14] == s32_core::smart_port::ETHERTYPE_LACP.to_be_bytes()
+    }));
+    let _ = sp.on_rx_frame(5_350, Port::A, &p_a, hw_both);
+    let _ = sp.on_rx_frame(5_350, Port::B, &p_b, hw_both);
+    let _ = sp.poll(5_360, hw_both);
+    assert_eq!(sp.role(), EffectivePortRole::Lacp { primary: Port::B });
+}

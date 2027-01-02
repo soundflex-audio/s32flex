@@ -19,6 +19,7 @@ const LACP_ACT_AGG: u8 = 1 << 2;
 const LACP_ACT_SYNC: u8 = 1 << 3;
 const LACP_ACT_COLLECT: u8 = 1 << 4;
 const LACP_ACT_DISTRIB: u8 = 1 << 5;
+const LACP_ACT_DEFAULT: u8 = LACP_ACT_ACTIVITY | LACP_ACT_SHORT_TO | LACP_ACT_AGG;
 
 const LACP_TX_INTERVAL_MS: u32 = 1_000;
 const LACP_SHORT_TIMEOUT_MS: u32 = 3_000;
@@ -468,6 +469,7 @@ impl SmartPortManager {
         self.tx_in_flight = None;
     }
 
+    #[inline(never)]
     fn enqueue_tx(&mut self, cmd: ProbeTx) {
         if self.tx_len >= TX_QUEUE_CAP {
             return;
@@ -483,25 +485,6 @@ impl SmartPortManager {
 
     pub(crate) fn is_dhcp_dual_probe(&self) -> bool {
         matches!(self.phase, ProbePhase::DhcpDual { .. })
-    }
-        if matches!(
-            self.tx_in_flight,
-            Some((ProbeTx::DhcpDiscover { use_mac_s: false, xid: tx_xid, .. }, _)) if tx_xid == xid
-        ) {
-            return true;
-        }
-        let mut i = 0;
-        while i < self.tx_len {
-            let idx = (self.tx_head + i) % TX_QUEUE_CAP;
-            if matches!(
-                self.tx_queue[idx],
-                Some(ProbeTx::DhcpDiscover { use_mac_s: false, xid: tx_xid, .. }) if tx_xid == xid
-            ) {
-                return true;
-            }
-            i += 1;
-        }
-        false
     }
 
     fn next_xid(&mut self) -> u32 {
@@ -677,16 +660,22 @@ impl SmartPortManager {
             last_rx_ms: now_ms,
         };
 
-        // Immediately cancel any pending LACP promotion (even if not yet in Lacp role)
-        // and withdraw running LACP whenever Partner drops Sync/Agg or changes Key/System.
         if sync_or_agg_dropped || key_or_sys_changed {
             self.pending_lacp_promote = false;
-            self.lacp_actor_state = [LACP_ACT_ACTIVITY | LACP_ACT_SHORT_TO | LACP_ACT_AGG; 2];
+            let keep_other = !key_or_sys_changed
+                && self.lacp_port_rank(rx_port.other(), now_ms) == 2;
+            if keep_other {
+                self.lacp_actor_state[idx] = LACP_ACT_DEFAULT;
+            } else {
+                self.lacp_actor_state = [LACP_ACT_DEFAULT; 2];
+            }
             if matches!(self.role, EffectivePortRole::Lacp { .. }) {
+                if keep_other && rx_port == self.active_port {
+                    self.active_port = rx_port.other();
+                }
                 self.lock_standby(StandbyReason::LacpLost);
             }
-            self.enqueue_tx(ProbeTx::Lacpdu(Port::A));
-            self.enqueue_tx(ProbeTx::Lacpdu(Port::B));
+            self.enqueue_up_lacpdus(now_ms, true);
             return;
         }
 
@@ -694,80 +683,95 @@ impl SmartPortManager {
     }
 
     fn lacp_actor_port_num(&self, port: Port) -> u16 {
-        if port == self.active_port { 1 } else { 2 }
+        // Bind Actor Port Number permanently to physical port per IEEE 802.3ad.
+        if port == Port::A { 1 } else { 2 }
     }
 
-    fn lacp_pair_eligible(&self, now_ms: u32) -> bool {
-        if !matches!(self.policy, PortPolicy::AutoSafe | PortPolicy::Lacp) {
-            return false;
-        }
-        if matches!(self.role, EffectivePortRole::Aes50 { .. }) || !(self.links.a_up && self.links.b_up) {
-            return false;
-        }
-        let a = self.lacp_partner[0];
-        let b = self.lacp_partner[1];
-        if !a.seen || !b.seen {
-            return false;
-        }
-        if now_ms.wrapping_sub(a.last_rx_ms) >= LACP_SHORT_TIMEOUT_MS
-            || now_ms.wrapping_sub(b.last_rx_ms) >= LACP_SHORT_TIMEOUT_MS
+    /// 0 = ineligible, 1 = eligible (Sync+Agg), 2 = confirmed (echoing our MAC & port num).
+    fn lacp_port_rank(&self, port: Port, now_ms: u32) -> u8 {
+        if !matches!(self.policy, PortPolicy::AutoSafe | PortPolicy::Lacp)
+            || matches!(self.role, EffectivePortRole::Aes50 { .. })
+            || !self.link_up(port)
         {
-            return false;
+            return 0;
         }
-        if a.sys_id != b.sys_id || a.sys_id == [0; 6] || a.sys_id == self.mac_m {
-            return false;
-        }
-        if a.key != b.key || a.key == 0 {
-            return false;
-        }
-        if a.port_num == 0 || b.port_num == 0 || a.port_num == b.port_num {
-            return false;
-        }
+        let p = self.lacp_partner[port as usize];
         let req = LACP_ACT_AGG | LACP_ACT_SYNC;
-        (a.state & req) == req && (b.state & req) == req
+        if !p.seen
+            || now_ms.wrapping_sub(p.last_rx_ms) >= LACP_SHORT_TIMEOUT_MS
+            || p.sys_id == [0; 6]
+            || p.sys_id == self.mac_m
+            || p.key == 0
+            || p.port_num == 0
+            || (p.state & req) != req
+        {
+            return 0;
+        }
+        if (p.state & LACP_ACT_COLLECT) != 0
+            && p.partner_sys_id == self.mac_m
+            && p.partner_port_num == self.lacp_actor_port_num(port)
+        {
+            2
+        } else {
+            1
+        }
     }
 
-    fn lacp_partner_confirmed(&self, now_ms: u32) -> bool {
-        if !self.lacp_pair_eligible(now_ms) {
-            return false;
+    fn enqueue_up_lacpdus(&mut self, now_ms: u32, force_all_up: bool) {
+        let dual_up = self.links.a_up && self.links.b_up;
+        let mut sent = false;
+        for port in [Port::A, Port::B] {
+            let want = self.link_up(port)
+                && (force_all_up
+                    || dual_up
+                    || self.policy == PortPolicy::Lacp
+                    || self.lacp_partner[port as usize].seen);
+            if want {
+                self.enqueue_tx(ProbeTx::Lacpdu(port));
+                sent = true;
+            }
         }
-        let a = self.lacp_partner[0];
-        let b = self.lacp_partner[1];
-        let exp_a = self.lacp_actor_port_num(Port::A);
-        let exp_b = self.lacp_actor_port_num(Port::B);
-        (a.state & LACP_ACT_COLLECT) != 0
-            && (b.state & LACP_ACT_COLLECT) != 0
-            && a.partner_sys_id == self.mac_m
-            && b.partner_sys_id == self.mac_m
-            && a.partner_port_num == exp_a
-            && b.partner_port_num == exp_b
+        if sent {
+            self.last_lacp_tx_ms = now_ms;
+        }
+    }
+
+    fn lacp_target_states(&self, now_ms: u32) -> (u8, [u8; 2]) {
+        let step1 = LACP_ACT_DEFAULT | LACP_ACT_SYNC | LACP_ACT_COLLECT;
+        let ra = self.lacp_port_rank(Port::A, now_ms);
+        let rb = self.lacp_port_rank(Port::B, now_ms);
+        let (a, b) = (self.lacp_partner[0], self.lacp_partner[1]);
+        let pair = if ra != 0 && rb != 0 && a.sys_id == b.sys_id && a.key == b.key && a.port_num != b.port_num {
+            ra.min(rb)
+        } else {
+            0
+        };
+        if pair == 0 && ra != 0 && rb != 0 {
+            return (0, [LACP_ACT_DEFAULT; 2]);
+        }
+        let target = |r: u8| match r {
+            2 => step1 | LACP_ACT_DISTRIB,
+            1 => step1,
+            _ => LACP_ACT_DEFAULT,
+        };
+        (pair, [target(ra), target(rb)])
     }
 
     fn evaluate_lacp(&mut self, now_ms: u32) {
-        if !self.lacp_pair_eligible(now_ms) {
-            self.pending_lacp_promote = false;
-            self.lacp_actor_state = [LACP_ACT_ACTIVITY | LACP_ACT_SHORT_TO | LACP_ACT_AGG; 2];
-            return;
-        }
-
-        let step1 = LACP_ACT_ACTIVITY | LACP_ACT_SHORT_TO | LACP_ACT_AGG | LACP_ACT_SYNC | LACP_ACT_COLLECT;
-        let step2 = step1 | LACP_ACT_DISTRIB;
-
-        if !self.lacp_partner_confirmed(now_ms) {
-            self.pending_lacp_promote = false;
-            // Step 1: reply Sync + Collecting; wait for partner confirmation before Distributing.
-            if self.lacp_actor_state[0] != step1 || self.lacp_actor_state[1] != step1 {
-                self.lacp_actor_state = [step1, step1];
-                self.enqueue_tx(ProbeTx::Lacpdu(Port::A));
-                self.enqueue_tx(ProbeTx::Lacpdu(Port::B));
-                self.last_lacp_tx_ms = now_ms;
+        let (pair, next) = self.lacp_target_states(now_ms);
+        self.pending_lacp_promote = pair == 2;
+        let mut changed = false;
+        for port in [Port::A, Port::B] {
+            let idx = port as usize;
+            if self.lacp_actor_state[idx] != next[idx] {
+                self.lacp_actor_state[idx] = next[idx];
+                changed = true;
+                if self.link_up(port) {
+                    self.enqueue_tx(ProbeTx::Lacpdu(port));
+                }
             }
-        } else {
-            // Step 2: Partner confirmed Sync + Collecting echoing our System & Port -> promote to LACP.
-            self.lacp_actor_state = [step2, step2];
-            self.pending_lacp_promote = true;
-            self.enqueue_tx(ProbeTx::Lacpdu(Port::A));
-            self.enqueue_tx(ProbeTx::Lacpdu(Port::B));
+        }
+        if changed {
             self.last_lacp_tx_ms = now_ms;
         }
     }
@@ -1073,10 +1077,12 @@ impl SmartPortManager {
         if links_changed {
             if !hw.links.a_up {
                 self.lacp_partner[0].seen = false;
+                self.lacp_actor_state[0] = LACP_ACT_DEFAULT;
                 self.pending_clear |= SMART_CLR_ETH_SEEN_A;
             }
             if !hw.links.b_up {
                 self.lacp_partner[1].seen = false;
+                self.lacp_actor_state[1] = LACP_ACT_DEFAULT;
                 self.pending_clear |= SMART_CLR_ETH_SEEN_B;
             }
             if !hw.links.a_up && !hw.links.b_up {
@@ -1168,15 +1174,18 @@ impl SmartPortManager {
             }
             PortPolicy::Lacp => {
                 self.pick_active_single(hw);
+                let dual = hw.links.a_up && hw.links.b_up;
+                if !dual {
+                    self.role = EffectivePortRole::Single(self.active_port);
+                }
+                if links_changed && (hw.links.a_up || hw.links.b_up) {
+                    self.enqueue_up_lacpdus(now_ms, true);
+                }
                 self.poll_lacp_timers(now_ms, hw);
-                if !matches!(self.role, EffectivePortRole::Lacp { .. }) {
-                    self.role = if hw.links.a_up && hw.links.b_up {
-                        EffectivePortRole::ActiveStandby {
-                            active: self.active_port,
-                            reason: StandbyReason::Policy,
-                        }
-                    } else {
-                        EffectivePortRole::Single(self.active_port)
+                if dual && !matches!(self.role, EffectivePortRole::Lacp { .. }) {
+                    self.role = EffectivePortRole::ActiveStandby {
+                        active: self.active_port,
+                        reason: StandbyReason::Policy,
                     };
                 }
                 return self.build_directives(hw);
@@ -1217,6 +1226,7 @@ impl SmartPortManager {
             let p = if hw.links.b_up && !hw.links.a_up { Port::B } else { Port::A };
             self.active_port = p;
             self.role = EffectivePortRole::Single(p);
+            self.poll_lacp_timers(now_ms, hw);
             return self.build_directives(hw);
         }
 
@@ -1312,33 +1322,33 @@ impl SmartPortManager {
     }
 
     fn poll_lacp_timers(&mut self, now_ms: u32, hw: PortHwState) {
-        if !(hw.links.a_up && hw.links.b_up) {
-            return;
-        }
-        // Complete deferred LACP promotion once bridge drains to bridge_idle == 1.
-        if self.pending_lacp_promote {
-            if !self.lacp_partner_confirmed(now_ms) {
+        let dual_up = hw.links.a_up && hw.links.b_up;
+        let (pair, cap) = self.lacp_target_states(now_ms);
+        let confirmed = dual_up && pair == 2;
+        if self.pending_lacp_promote && confirmed {
+            if !self.role.is_bridge() || (hw.smart_bcast & BCAST_BRIDGE_IDLE) != 0 {
+                self.role = EffectivePortRole::Lacp { primary: self.active_port };
+                self.phase = ProbePhase::Done;
                 self.pending_lacp_promote = false;
-                self.lacp_actor_state = [LACP_ACT_ACTIVITY | LACP_ACT_SHORT_TO | LACP_ACT_AGG; 2];
-            } else {
-                let bridge_idle = (hw.smart_bcast & BCAST_BRIDGE_IDLE) != 0;
-                if !self.role.is_bridge() || bridge_idle {
-                    self.role = EffectivePortRole::Lacp { primary: self.active_port };
-                    self.phase = ProbePhase::Done;
-                    self.pending_lacp_promote = false;
+            }
+        } else if !confirmed {
+            self.pending_lacp_promote = false;
+            for idx in 0..2 {
+                self.lacp_actor_state[idx] = (self.lacp_actor_state[idx] & cap[idx]) | LACP_ACT_DEFAULT;
+            }
+            if dual_up && matches!(self.role, EffectivePortRole::Lacp { .. }) {
+                let act = self.active_port as usize;
+                if (cap[act] & LACP_ACT_DISTRIB) == 0 && (cap[act ^ 1] & LACP_ACT_DISTRIB) != 0 {
+                    self.active_port = self.active_port.other();
                 }
+                self.lock_standby(StandbyReason::LacpLost);
             }
         }
 
-        if matches!(self.role, EffectivePortRole::Lacp { .. }) && !self.lacp_partner_confirmed(now_ms) {
-            self.lacp_actor_state = [LACP_ACT_ACTIVITY | LACP_ACT_SHORT_TO | LACP_ACT_AGG; 2];
-            self.lock_standby(StandbyReason::LacpLost);
-        }
-
-        if now_ms.wrapping_sub(self.last_lacp_tx_ms) >= LACP_TX_INTERVAL_MS {
-            self.last_lacp_tx_ms = now_ms;
-            self.enqueue_tx(ProbeTx::Lacpdu(Port::A));
-            self.enqueue_tx(ProbeTx::Lacpdu(Port::B));
+        if (hw.links.a_up || hw.links.b_up)
+            && now_ms.wrapping_sub(self.last_lacp_tx_ms) >= LACP_TX_INTERVAL_MS
+        {
+            self.enqueue_up_lacpdus(now_ms, false);
         }
     }
 
@@ -1667,8 +1677,8 @@ impl SmartPortManager {
     fn encode_lacpdu(&self, port: Port, out: &mut [u8; MAX_FRAME]) -> usize {
         const LEN: usize = 124;
         out[..LEN].fill(0);
-        let src = if port == self.active_port { self.mac_m } else { self.mac_s };
-        let port_num: u16 = if port == self.active_port { 1 } else { 2 };
+        let src = if port == Port::A { self.mac_m } else { self.mac_s };
+        let port_num = self.lacp_actor_port_num(port);
         let idx = port as usize;
         out[0..6].copy_from_slice(&LACP_DST_MAC);
         out[6..12].copy_from_slice(&src);
