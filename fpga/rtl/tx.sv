@@ -75,6 +75,10 @@ module tx_port #(parameter PORT = 0)(
  end
 
  reg [7:0] waitq = 0, shortq = 0, midq = 0, q_bank = 0, hold_mig = 0;
+ // Two pending blocks for FPP8/16, one for FPP32. Store only the newest
+ // deadline: the previous block is exactly one span earlier on both clocks.
+ // A third arrival discards the oldest block, keeping bounded latency.
+ reg [7:0] backlog = 0, tail_bank = 0;
  reg [2:0] scan = 0, rr = 0, cur_stream = 0;
  reg frame_bank = 0;
 
@@ -207,10 +211,10 @@ module tx_port #(parameter PORT = 0)(
  reg        sfd_d1 = 0, sfd_d2 = 0;
 
  wire beacon_rdy = beacon_pending && beacon_en && (beacon_port == PORT[0]);
- wire start      = !busy && !delay_valid && !valid && !tx[2] && (walk == 4'd0) && !tick;
+ wire start      = !st_jam && !busy && !delay_valid && !valid && !tx[2] && (walk == 4'd0) && !tick;
 
  assign tx_active      = busy || delay_valid || valid || tx[2];
- assign ctrl_req       = start && tx_en && ctrl;
+ assign ctrl_req       = start && tx_en && ctrl && !(|(waitq & hold_mig));
  wire [7:0] drain_wait = waitq & (q_bank ^ {8{active_bank}});
  wire       drain_tx   = tx_active && !raw && !beacon && (frame_bank != active_bank);
  assign drain_busy     = (|drain_wait) || drain_tx;
@@ -230,9 +234,13 @@ module tx_port #(parameter PORT = 0)(
 
  // Drain pre-swap frames at highest priority (deadlock-free across mixed-FPP bidirectional swaps),
  // and hold newly-changed/migrated active slots until the peer port finishes draining.
- wire [7:0] eligible_queue = (|drain_wait) ? drain_wait : ((|shortq) ? shortq : ((|midq) ? midq : waitq));
+ wire [7:0] eligible_queue = (|drain_wait) ? drain_wait : ((|(shortq & ~hold_mig)) ? shortq : ((|(midq & ~hold_mig)) ? midq : waitq));
  wire       rr_ready       = eligible_queue[rr] && !hold_mig[rr];
  assign sg_req             = start && tx_en && !cfg_wr && (beacon_rdy || rr_ready);
+
+ // Service a pair oldest-first; the original entry remains for the next grant.
+ wire [5:0] earlier = backlog[rr] ? fpp(d[3:2]) : 6'd0;
+ wire pending = waitq[scan] && !(swap_pulse && !slot_drain[scan]);
 
  always @(posedge clk) begin
   ctrl_done   <= 1'b0;
@@ -269,14 +277,17 @@ module tx_port #(parameter PORT = 0)(
 
   if (!tx_en || st_jam) begin
    waitq    <= 8'd0;
+   backlog  <= 8'd0;
    shortq   <= 8'd0;
    midq     <= 8'd0;
    hold_mig <= 8'd0;
   end else if (swap_pulse) begin
    waitq    <= waitq  & slot_drain;
+   backlog  <= backlog & slot_drain;
    shortq   <= shortq & slot_drain;
    midq     <= midq   & slot_drain;
-   q_bank   <= (q_bank & ~slot_keep) | ({8{active_bank}} & slot_keep);
+   // Even an unchanged descriptor can have pre-cutover data queued.
+   // Do not retag that data with the new token.
    hold_mig <= ~slot_keep & on_port[active_bank];
   end else if (!peer_drain_busy) begin
    hold_mig <= 8'd0;
@@ -301,11 +312,14 @@ module tx_port #(parameter PORT = 0)(
    walk <= walk - 4'd1;
    scan <= scan + 3'd1;
    if (eligible && (edges >= span)) begin
-    if (waitq[scan] && !(swap_pulse && !slot_drain[scan])) lost <= lost + 32'd1;
+    if (pending && (backlog[scan] || span == 6'd32)) lost <= lost + 32'd1;
+    backlog[scan]  <= pending && (span != 6'd32);
     due_phys[scan] <= phys_now - span;
     due_st[scan]   <= now;
     waitq[scan]    <= 1'b1;
-    q_bank[scan]   <= active_bank;
+    // The former tail becomes the head if a packet was already due.
+    q_bank[scan]    <= pending && (span != 6'd32) ? tail_bank[scan] : active_bank;
+    tail_bank[scan] <= active_bank;
     shortq[scan]   <= (span == 6'd8);
     midq[scan]     <= (span == 6'd16);
    end
@@ -346,15 +360,19 @@ module tx_port #(parameter PORT = 0)(
       value      <= trans_value;
      end
     end else begin
-     waitq[rr]  <= 1'b0;
-     shortq[rr] <= 1'b0;
-     midq[rr]   <= 1'b0;
+     backlog[rr] <= 1'b0;
+     q_bank[rr]  <= tail_bank[rr];
+     if (!backlog[rr]) begin
+      waitq[rr]  <= 1'b0;
+      shortq[rr] <= 1'b0;
+      midq[rr]   <= 1'b0;
+     end
      frame_bank <= q_bank[rr];
      session    <= (q_bank[rr] == active_bank) ? active_token : prev_token;
      cur_stream <= rr;
      rr         <= rr + 3'd1;
-     base       <= due_phys[rr];
-     stamp      <= due_st[rr];
+     base       <= due_phys[rr] - earlier;
+     stamp      <= due_st[rr] - {26'd0, earlier};
      dst        <= {dst_hi_rd, dst_id_rd[31:16]};
      sid        <= dst_id_rd[15:0];
      size       <= fpp(d[3:2]);
