@@ -1262,7 +1262,8 @@ impl S32App {
             }
 
             let cfg_copy = *self.config_store.applied();
-            let suppress_discover = self.smart_port.holds_mac_m_discover(self.net.discovering_xid());
+            let has_link = self.last_links.a_up || self.last_links.b_up;
+            let suppress_discover = !has_link || self.smart_port.is_dhcp_dual_probe();
             self.net.poll_inner(
                 now_ms,
                 new_role,

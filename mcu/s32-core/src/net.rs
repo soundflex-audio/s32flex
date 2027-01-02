@@ -16,6 +16,7 @@ pub const IGMP_LEAVE_IP: [u8; 4] = [224, 0, 0, 2];
 
 const DHCP_RETRY_MS: u32 = 1_500;
 const DHCP_AUTOIP_FALLBACK_RETRIES: u8 = 3;
+const DHCP_AUTOIP_RETRY_MS: u32 = 30_000;
 const AUTOIP_PROBE_MS: u32 = 400;
 const SAP_INTERVAL_MS: u32 = 2_500;
 const IGMP_REPORT_INTERVAL_MS: u32 = 15_000;
@@ -38,7 +39,7 @@ enum DhcpState {
     Renewing { last_tx_ms: u32 },
     Rebinding { last_tx_ms: u32 },
     AutoIpProbe { cand_ip: [u8; 4], probes_sent: u8, last_ms: u32 },
-    AutoIpBound,
+    AutoIpBound { last_dhcp_ms: u32 },
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -233,12 +234,12 @@ impl NetStack {
         self.dhcp_xid
     }
 
-    fn abandon_offer_keep_autoip(&mut self) {
+    fn abandon_offer_keep_autoip(&mut self, now_ms: u32) {
         self.dhcp_server = [0; 4];
         self.dhcp_server_mac = [0; 6];
         self.dhcp_offered = [0; 4];
         self.next_dhcp_xid();
-        self.dhcp = DhcpState::AutoIpBound;
+        self.dhcp = DhcpState::AutoIpBound { last_dhcp_ms: now_ms };
     }
 
     fn restart_discover(&mut self, now_ms: u32) {
@@ -259,13 +260,20 @@ impl NetStack {
     }
 
     pub(crate) fn on_smart_port_discover_sent(&mut self, now_ms: u32, xid: u32) {
-        if let DhcpState::Discovering { retries, .. } = self.dhcp {
-            if self.dhcp_xid == xid && retries < DHCP_AUTOIP_FALLBACK_RETRIES {
-                self.dhcp = DhcpState::Discovering {
-                    started_ms: now_ms,
-                    retries: retries + 1,
-                };
+        match self.dhcp {
+            DhcpState::Discovering { retries, .. } => {
+                if self.dhcp_xid == xid && retries < DHCP_AUTOIP_FALLBACK_RETRIES {
+                    self.dhcp = DhcpState::Discovering {
+                        started_ms: now_ms,
+                        retries: retries + 1,
+                    };
+                }
             }
+            DhcpState::AutoIpBound { .. } => {
+                self.dhcp_xid = xid;
+                self.dhcp = DhcpState::AutoIpBound { last_dhcp_ms: now_ms };
+            }
+            _ => {}
         }
     }
 
@@ -403,8 +411,8 @@ impl NetStack {
         if self.cfg.mode != IpMode::DhcpAutoIp || offer.yiaddr == [0; 4] {
             return;
         }
-        if matches!(self.dhcp, DhcpState::Discovering { .. } | DhcpState::AutoIpProbe { .. } | DhcpState::AutoIpBound) {
-            let keep_autoip = matches!(self.dhcp, DhcpState::AutoIpBound)
+        if matches!(self.dhcp, DhcpState::Discovering { .. } | DhcpState::AutoIpProbe { .. } | DhcpState::AutoIpBound { .. }) {
+            let keep_autoip = matches!(self.dhcp, DhcpState::AutoIpBound { .. })
                 && self.source == IpSource::AutoIp
                 && self.cur_ip != [0; 4];
             self.dhcp_xid = offer.xid;
@@ -543,7 +551,7 @@ impl NetStack {
                 if now_ms.wrapping_sub(started_ms) >= DHCP_RETRY_MS {
                     if retries >= 3 {
                         if keep_autoip {
-                            self.abandon_offer_keep_autoip();
+                            self.abandon_offer_keep_autoip(now_ms);
                         } else {
                             self.restart_discover(now_ms);
                         }
@@ -669,7 +677,7 @@ impl NetStack {
                         self.set_bound_ip(cand_ip, [255, 255, 0, 0], [0, 0, 0, 0], IpSource::AutoIp);
                         let len = encode_arp_announce(self.mac_m, cand_ip, tx_buf);
                         let _ = send_padded(fpga, port, tx_buf, len);
-                        self.dhcp = DhcpState::AutoIpBound;
+                        self.dhcp = DhcpState::AutoIpBound { last_dhcp_ms: now_ms };
                     } else {
                         let len = encode_arp_probe(self.mac_m, cand_ip, tx_buf);
                         if send_padded(fpga, port, tx_buf, len) == TxSubmit::Sent {
@@ -682,7 +690,24 @@ impl NetStack {
                     }
                 }
             }
-            DhcpState::AutoIpBound => {}
+            DhcpState::AutoIpBound { last_dhcp_ms } => {
+                if !suppress_discover_tx
+                    && now_ms.wrapping_sub(last_dhcp_ms) >= DHCP_AUTOIP_RETRY_MS
+                {
+                    let xid = self.dhcp_xid.wrapping_add(1).max(1);
+                    let len = encode_dhcp_discover_with_hostname(self.mac_m, xid, true, tx_buf);
+                    match send_padded(fpga, port, tx_buf, len) {
+                        TxSubmit::Sent => {
+                            self.dhcp_xid = xid;
+                            self.dhcp = DhcpState::AutoIpBound { last_dhcp_ms: now_ms };
+                        }
+                        TxSubmit::Aborted => {
+                            self.dhcp = DhcpState::AutoIpBound { last_dhcp_ms: now_ms };
+                        }
+                        TxSubmit::Busy => {}
+                    }
+                }
+            }
         }
 
         if self.cur_ip == [0; 4] {
@@ -785,7 +810,7 @@ impl NetStack {
                     };
                     return;
                 }
-                DhcpState::AutoIpBound
+                DhcpState::AutoIpBound { .. }
                     if self.source == IpSource::AutoIp && self.cur_ip != [0; 4] && spa == self.cur_ip =>
                 {
                     self.clear_bound_ip();
@@ -1041,7 +1066,10 @@ impl NetStack {
         }
 
         match (self.dhcp, msg_type) {
-            (DhcpState::Discovering { .. }, 2) if yiaddr != [0; 4] => {
+            (DhcpState::Discovering { .. } | DhcpState::AutoIpBound { .. }, 2) if yiaddr != [0; 4] => {
+                let keep_autoip = matches!(self.dhcp, DhcpState::AutoIpBound { .. })
+                    && self.source == IpSource::AutoIp
+                    && self.cur_ip != [0; 4];
                 self.dhcp_offered = yiaddr;
                 self.dhcp_server = server_ip;
                 self.dhcp_server_mac = src_mac;
@@ -1051,7 +1079,7 @@ impl NetStack {
                 self.dhcp = DhcpState::Selecting {
                     started_ms: now_ms.wrapping_sub(DHCP_RETRY_MS),
                     retries: 0,
-                    keep_autoip: false,
+                    keep_autoip,
                 };
             }
             (
@@ -1070,7 +1098,7 @@ impl NetStack {
                 self.dhcp = DhcpState::Bound;
             }
             (DhcpState::Selecting { keep_autoip: true, .. }, 6) => {
-                self.abandon_offer_keep_autoip();
+                self.abandon_offer_keep_autoip(now_ms);
             }
             (
                 DhcpState::Selecting { keep_autoip: false, .. }

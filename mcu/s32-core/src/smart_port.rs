@@ -481,17 +481,9 @@ impl SmartPortManager {
         self.net_discover_xid = xid.unwrap_or(0);
     }
 
-    pub(crate) fn holds_mac_m_discover(&self, net_xid: Option<u32>) -> bool {
-        let Some(xid) = net_xid else {
-            return false;
-        };
-        if xid == 0
-            || self.xid_m != xid
-            || self.offer_m.is_some()
-            || !matches!(self.phase, ProbePhase::DhcpDual { .. })
-        {
-            return false;
-        }
+    pub(crate) fn is_dhcp_dual_probe(&self) -> bool {
+        matches!(self.phase, ProbePhase::DhcpDual { .. })
+    }
         if matches!(
             self.tx_in_flight,
             Some((ProbeTx::DhcpDiscover { use_mac_s: false, xid: tx_xid, .. }, _)) if tx_xid == xid

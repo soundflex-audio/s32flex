@@ -61,6 +61,8 @@ struct MockTriFpga {
     aes67_src_ip: [u8; 4],
     rx_queue: Vec<(RxMeta, Vec<u8>)>,
     tx_sent: Vec<(Port, Vec<u8>)>,
+    tx_submit_result: TxSubmit,
+    tx_attempts: usize,
 }
 
 impl MockTriFpga {
@@ -82,6 +84,8 @@ impl MockTriFpga {
             aes67_src_ip: [0; 4],
             rx_queue: Vec::new(),
             tx_sent: Vec::new(),
+            tx_submit_result: TxSubmit::Sent,
+            tx_attempts: 0,
         }
     }
 
@@ -118,8 +122,11 @@ impl FpgaPort for MockTriFpga {
         true
     }
     fn tx_send_ts(&mut self, frame: &[u8], port: Port, _tx_ts_arm: bool) -> TxSubmit {
-        self.tx_sent.push((port, frame.to_vec()));
-        TxSubmit::Sent
+        self.tx_attempts += 1;
+        if self.tx_submit_result == TxSubmit::Sent {
+            self.tx_sent.push((port, frame.to_vec()));
+        }
+        self.tx_submit_result
     }
     fn ctrl_drop_count(&mut self) -> u32 {
         self.ctrl_drops
@@ -875,4 +882,167 @@ fn s32app_autoip_bound_then_dual_link_offer_without_ack_preserves_ip() {
     assert_eq!(app.net.ip(), autoip);
     assert_eq!(app.net.source(), IpSource::AutoIp);
     assert_eq!(fpga.aes67_src_ip, autoip);
+}
+
+#[test]
+fn autoip_bound_retries_dhcp_periodically_and_zero_link_defers_retries() {
+    let mut fpga = MockTriFpga::new(LinkStatus { a_up: false, b_up: false });
+    let mut board = MockBoard::new();
+    let mut app = S32App::new_const();
+    app.init(DsproS32::new(MAC_M), MAC_M, &mut fpga, &mut board);
+    fpga.tx_sent.clear();
+    // With zero links up, waiting 10 s must not burn DHCP Discover retries into AutoIP.
+    for ms in (100u32..=10_000).step_by(500) {
+        app_tick(&mut app, &mut fpga, &mut board, ms);
+    }
+    assert_eq!(app.net.source(), IpSource::Unbound);
+    assert!(
+        !fpga.tx_sent.iter().any(|(_, f)| parse_dhcp_client_frame(f).is_some()),
+        "must not emit DHCP Discover while both links are down"
+    );
+
+    // Direct NetStack check: AutoIpBound preserves 169.254.x.x and retries Discover after 30 s.
+    let mut tx_buf = [0u8; MAX_FRAME];
+    let role = EffectivePortRole::Single(Port::A);
+    let tx_cfg = DeviceConfig::DEFAULT.aes67_tx_cfg;
+    let (mut net, autoip) = reach_autoip_bound(&mut fpga, &mut tx_buf);
+    net.poll(35_000, role, &tx_cfg, [0; 8], &mut fpga, &mut tx_buf);
+    assert!(fpga.tx_sent.is_empty(), "must not retry before 30 s interval");
+    net.poll(36_100, role, &tx_cfg, [0; 8], &mut fpga, &mut tx_buf);
+    let disc = fpga
+        .tx_sent
+        .iter()
+        .find_map(|(_, f)| parse_dhcp_client_frame(f).filter(|d| d.msg_type == 1))
+        .expect("expected periodic DHCP Discover from AutoIpBound");
+    assert!(disc.has_opt12);
+    assert_eq!(net.ip(), autoip);
+    assert_eq!(net.source(), IpSource::AutoIp);
+
+    // Offer -> Request -> ACK seamlessly promotes AutoIP to DHCP.
+    let offer = build_dhcp_reply(
+        MAC_M.0,
+        SRV1_MAC,
+        SRV1_IP,
+        SRV1_IP,
+        ASSIGNED_IP,
+        MAC_M.0,
+        disc.xid,
+        2,
+        3600,
+    );
+    net.on_rx_frame(36_200, Port::A, &offer, role, &mut fpga, &mut tx_buf);
+    fpga.tx_sent.clear();
+    net.poll(36_200, role, &tx_cfg, [0; 8], &mut fpga, &mut tx_buf);
+    assert_eq!(net.ip(), autoip, "keep AutoIP until ACK");
+    let req = fpga
+        .tx_sent
+        .iter()
+        .find_map(|(_, f)| parse_dhcp_client_frame(f).filter(|d| d.msg_type == 3))
+        .expect("expected DHCPREQUEST after Offer in AutoIpBound");
+    let ack = build_dhcp_reply(
+        MAC_M.0,
+        SRV1_MAC,
+        SRV1_IP,
+        SRV1_IP,
+        ASSIGNED_IP,
+        MAC_M.0,
+        req.xid,
+        5,
+        3600,
+    );
+    net.on_rx_frame(36_250, Port::A, &ack, role, &mut fpga, &mut tx_buf);
+    assert_eq!(net.source(), IpSource::Dhcp);
+    assert_eq!(net.ip(), ASSIGNED_IP);
+}
+
+#[test]
+fn autoip_bound_defers_to_dhcp_dual_and_handles_tx_failures() {
+    // S32App in AutoIpBound plugs Port B right as the 30 s retry expires: only SmartPort emits MAC_M Discover.
+    let mut app = S32App::new_const();
+    let mut fpga = MockTriFpga::new(LinkStatus { a_up: true, b_up: false });
+    let mut board = MockBoard::new();
+    app.init(DsproS32::new(MAC_M), MAC_M, &mut fpga, &mut board);
+    for ms in [10u32, 1_510, 3_010, 4_510, 4_910, 5_310, 5_710, 6_110] {
+        app_tick(&mut app, &mut fpga, &mut board, ms);
+    }
+    assert_eq!(app.net.source(), IpSource::AutoIp);
+
+    fpga.links = LinkStatus { a_up: true, b_up: true };
+    fpga.smart_bcast = BCAST_BRIDGE_IDLE | BCAST_ETH_SEEN_A | BCAST_ETH_SEEN_B;
+    fpga.tx_sent.clear();
+    for ms in (36_200u32..=38_200).step_by(10) {
+        app_tick(&mut app, &mut fpga, &mut board, ms);
+    }
+    let mac_m_discovers: Vec<u32> = fpga
+        .tx_sent
+        .iter()
+        .filter_map(|(_, f)| parse_dhcp_client_frame(f))
+        .filter(|d| d.msg_type == 1 && d.chaddr == MAC_M.0)
+        .map(|d| d.xid)
+        .collect();
+    assert_eq!(
+        mac_m_discovers.len(),
+        1,
+        "AutoIpBound must not emit a delayed duplicate Discover after DhcpDual finishes"
+    );
+    // A late Offer for SmartPort's MAC_M XID arriving after DhcpDual ended still promotes to DHCP.
+    let late_sp_xid = mac_m_discovers[0];
+    fpga.tx_sent.clear();
+    fpga.push_rx(
+        Port::A,
+        build_dhcp_reply(MAC_M.0, SRV1_MAC, SRV1_IP, SRV1_IP, ASSIGNED_IP, MAC_M.0, late_sp_xid, 2, 60),
+    );
+    app_tick(&mut app, &mut fpga, &mut board, 38_250);
+    assert!(
+        fpga.tx_sent.iter().any(|(_, f)| parse_dhcp_client_frame(f).is_some_and(|d| d.msg_type == 3 && d.xid == late_sp_xid)),
+        "NetStack must track SmartPort Discover XID in AutoIpBound"
+    );
+
+    // Busy must not mutate dhcp_xid (late Offer for the previous Discover stays matchable).
+    let mut tx_buf = [0u8; MAX_FRAME];
+    let role = EffectivePortRole::Single(Port::A);
+    let tx_cfg = DeviceConfig::DEFAULT.aes67_tx_cfg;
+    let (mut net, _autoip) = reach_autoip_bound(&mut fpga, &mut tx_buf);
+    net.poll(36_100, role, &tx_cfg, [0; 8], &mut fpga, &mut tx_buf);
+    let prev_xid = fpga
+        .tx_sent
+        .iter()
+        .find_map(|(_, f)| parse_dhcp_client_frame(f).filter(|d| d.msg_type == 1).map(|d| d.xid))
+        .unwrap();
+    fpga.tx_sent.clear();
+    fpga.tx_attempts = 0;
+    fpga.tx_submit_result = TxSubmit::Busy;
+    net.poll(66_200, role, &tx_cfg, [0; 8], &mut fpga, &mut tx_buf);
+    assert_eq!(fpga.tx_attempts, 1);
+    assert!(fpga.tx_sent.is_empty());
+    fpga.tx_submit_result = TxSubmit::Sent;
+    let late_offer = build_dhcp_reply(
+        MAC_M.0,
+        SRV1_MAC,
+        SRV1_IP,
+        SRV1_IP,
+        ASSIGNED_IP,
+        MAC_M.0,
+        prev_xid,
+        2,
+        3600,
+    );
+    net.on_rx_frame(66_250, Port::A, &late_offer, role, &mut fpga, &mut tx_buf);
+    net.poll(66_250, role, &tx_cfg, [0; 8], &mut fpga, &mut tx_buf);
+    assert!(
+        fpga.tx_sent.iter().any(|(_, f)| parse_dhcp_client_frame(f).is_some_and(|d| d.msg_type == 3 && d.xid == prev_xid)),
+        "Busy retry must preserve previous dhcp_xid"
+    );
+
+    // Aborted must back off for DHCP_AUTOIP_RETRY_MS instead of retrying every poll.
+    let (mut net2, _autoip2) = reach_autoip_bound(&mut fpga, &mut tx_buf);
+    fpga.tx_attempts = 0;
+    fpga.tx_submit_result = TxSubmit::Aborted;
+    for ms in [36_100u32, 36_200, 37_000, 65_000] {
+        net2.poll(ms, role, &tx_cfg, [0; 8], &mut fpga, &mut tx_buf);
+    }
+    assert_eq!(fpga.tx_attempts, 1, "Aborted retry must back off until next interval");
+    fpga.tx_submit_result = TxSubmit::Sent;
+    net2.poll(66_200, role, &tx_cfg, [0; 8], &mut fpga, &mut tx_buf);
+    assert_eq!(fpga.tx_attempts, 2);
 }
